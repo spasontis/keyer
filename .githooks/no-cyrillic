@@ -1,0 +1,29 @@
+#!/bin/sh
+# Rejects Cyrillic text. The repository is English-only.
+# Usage:
+#   no-cyrillic staged          added lines and file names in the index
+#   no-cyrillic msg <file>      commit message file
+#   no-cyrillic tree <rev>      every tracked file and path at <rev>
+#   no-cyrillic log <range>     commit messages in <range>
+set -eu
+pat='\p{Cyrillic}'
+fail() { echo "error: Cyrillic text is not allowed in this repository ($1)" >&2; exit 1; }
+case "${1:-}" in
+staged)
+  names=$(git diff --cached --name-only --diff-filter=ACMR -z | tr '\0' '\n')
+  printf '%s\n' "$names" | perl -CSD -ne "exit 1 if /$pat/" || fail "file name"
+  git diff --cached --no-color -U0 --diff-filter=ACMR \
+    | perl -CSD -ne "next unless /^\+/ && !/^\+\+\+ /; if (/$pat/) { print STDERR \$_; \$bad=1 } END { exit(\$bad ? 1 : 0) }" \
+    || fail "added lines above" ;;
+msg)
+  grep -v '^#' "$2" | perl -CSD -ne "exit 1 if /$pat/" || fail "commit message" ;;
+tree)
+  git ls-tree -r --name-only -z "$2" | tr '\0' '\n' | perl -CSD -ne "exit 1 if /$pat/" || fail "file name at $2"
+  if git grep -I -l -P "$pat" "$2" -- . >/dev/null 2>&1; then
+    git grep -I -l -P "$pat" "$2" -- . | sed 's/^/  /' >&2
+    fail "files above at $2"
+  fi ;;
+log)
+  git log --format=%B "$2" | perl -CSD -ne "exit 1 if /$pat/" || fail "commit message in $2" ;;
+*) echo "usage: no-cyrillic staged|msg <file>|tree <rev>|log <range>" >&2; exit 2 ;;
+esac

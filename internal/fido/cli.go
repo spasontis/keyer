@@ -1,0 +1,383 @@
+package fido
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spasontis/keyer/internal/config"
+	"github.com/spasontis/keyer/internal/secret"
+)
+
+// CLI is the libfido2 tools backend for Linux and macOS. Input goes to the
+// tool's stdin, output is read from stdout; no secrets in arguments,
+// environment or files. With PIN=true the tool asks for the PIN in the terminal.
+type CLI struct {
+	AssertPath string // absolute path of fido2-assert
+	CredPath   string // absolute path of fido2-cred
+	TokenPath  string // absolute path of fido2-token
+	// IDs is the device list (USB vendor and product IDs); empty means any
+	// FIDO2 device that fido2-token -L reports.
+	IDs []config.USBID
+	// Env is the child tool environment. nil means LC_ALL=C only.
+	Env []string
+}
+
+// NewCLI checks that the paths are absolute: tools are not looked up in PATH.
+func NewCLI(assert, cred, token string, ids ...config.USBID) (*CLI, error) {
+	for _, p := range []string{assert, cred, token} {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("libfido2 tool path is not absolute: %q", p)
+		}
+	}
+	return &CLI{AssertPath: assert, CredPath: cred, TokenPath: token, IDs: ids}, nil
+}
+
+// Name returns the backend name.
+func (c *CLI) Name() string { return "libfido2-cli" }
+
+// maxCredID is the credential ID limit: the fido2-assert input fits into the
+// locked 4 KiB buffer without growing.
+const maxCredID = 1024
+
+// maxOutput is the tool output limit; more is a parse error.
+const maxOutput = 64 << 10
+
+// fixedBuffer collects output in a locked buffer of fixed capacity, so that
+// buffer growth leaves no copies of the secret in memory.
+type fixedBuffer struct {
+	sb       *secret.Buffer
+	b        []byte
+	overflow bool
+}
+
+func newFixedBuffer() (*fixedBuffer, error) {
+	sb, err := secret.NewLocked(maxOutput)
+	if err != nil {
+		return nil, err
+	}
+	return &fixedBuffer{sb: sb, b: sb.Bytes()[:0]}, nil
+}
+
+// readFrom reads r until EOF directly into the buffer. Data beyond capacity is
+// read into a small wiped slice and flagged as overflow.
+func (f *fixedBuffer) readFrom(r io.Reader) error {
+	var spill [512]byte
+	defer secret.Wipe(spill[:])
+	for {
+		var n int
+		var err error
+		if len(f.b) < cap(f.b) {
+			n, err = r.Read(f.b[len(f.b):cap(f.b)])
+			f.b = f.b[:len(f.b)+n]
+		} else {
+			n, err = r.Read(spill[:])
+			if n > 0 {
+				f.overflow = true
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (f *fixedBuffer) wipe() {
+	f.b = nil
+	f.sb.Destroy()
+}
+
+func (c *CLI) env() []string {
+	if c.Env != nil {
+		return c.Env
+	}
+	return []string{"LC_ALL=C"}
+}
+
+// run starts a tool; stdin is wiped by the caller, stdout is wiped here
+// after parse. The tool stdout is a dedicated os.Pipe: an os/exec writer
+// that is not an *os.File would pass the hmac-secret output through an
+// unwiped io.Copy buffer. stdin via bytes.Reader makes no such copy:
+// io.Copy uses WriteTo.
+func (c *CLI) run(ctx context.Context, path string, args []string, stdin []byte, parse func(out [][]byte) error) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("tool path is not absolute: %q", path)
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = c.env()
+	cmd.Stdin = bytes.NewReader(stdin)
+	// A child of the tool may hold stderr: after cancel, Wait waits no longer than this.
+	cmd.WaitDelay = 2 * time.Second
+	out, err := newFixedBuffer()
+	if err != nil {
+		return err
+	}
+	defer out.wipe()
+	errb := &bytes.Buffer{}
+	cmd.Stderr = &limitWriter{w: errb, n: 4096}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("output pipe: %w", err)
+	}
+	cmd.Stdout = pw
+	if err := cmd.Start(); err != nil {
+		pr.Close()
+		pw.Close()
+		return fmt.Errorf("start %s: %w", filepath.Base(path), err)
+	}
+	pw.Close()
+	// Canceling ctx unblocks the read even if a child of the tool holds the pipe.
+	stop := context.AfterFunc(ctx, func() { _ = pr.SetReadDeadline(time.Unix(1, 0)) })
+	rerr := out.readFrom(pr)
+	stop()
+	pr.Close()
+	err = cmd.Wait()
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: %v", ErrTimeout, ctx.Err())
+	}
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ParseError(errb.Bytes())
+		}
+		return fmt.Errorf("start %s: %w", filepath.Base(path), err)
+	}
+	if rerr != nil {
+		return fmt.Errorf("%w: read output: %v", ErrProtocol, rerr)
+	}
+	if out.overflow {
+		return fmt.Errorf("%w: output exceeds %d bytes", ErrProtocol, maxOutput)
+	}
+	return parse(bytes.Split(bytes.TrimRight(out.b, "\n"), []byte("\n")))
+}
+
+type limitWriter struct {
+	w io.Writer
+	n int
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if l.n <= 0 {
+		return n, nil
+	}
+	if len(p) > l.n {
+		p = p[:l.n]
+	}
+	l.n -= len(p)
+	_, err := l.w.Write(p)
+	return n, err
+}
+
+var tokenLine = regexp.MustCompile(`^(.+?): vendor=0x([0-9a-fA-F]{4}), product=0x([0-9a-fA-F]{4}) \((.*)\)$`)
+
+// ParseTokenList parses fido2-token -L output.
+func ParseTokenList(out []byte) ([]Device, error) {
+	var devs []Device
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		m := tokenLine.FindStringSubmatch(line)
+		if m == nil {
+			return nil, fmt.Errorf("%w: fido2-token -L line", ErrProtocol)
+		}
+		v, _ := strconv.ParseUint(m[2], 16, 16)
+		p, _ := strconv.ParseUint(m[3], 16, 16)
+		devs = append(devs, Device{Path: m[1], VID: uint16(v), PID: uint16(p), Product: m[4]})
+	}
+	return devs, nil
+}
+
+// Devices runs fido2-token -L and filters by IDs.
+func (c *CLI) Devices(ctx context.Context) ([]Device, error) {
+	var all []Device
+	err := c.run(ctx, c.TokenPath, []string{"-L"}, nil, func(lines [][]byte) error {
+		var err error
+		all, err = ParseTokenList(bytes.Join(lines, []byte("\n")))
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out []Device
+	for _, d := range all {
+		if listed(c.IDs, d.VID, d.PID) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func validRPID(s string) error {
+	if s == "" || strings.ContainsAny(s, "\n\x00") {
+		return errors.New("invalid rp_id")
+	}
+	return nil
+}
+
+// AssertArgs returns the fido2-assert arguments. They hold no secrets: only
+// flags and the device path.
+func AssertArgs(dev string, pin bool) []string {
+	args := []string{"-G", "-h", "-t", "up=true"}
+	if pin {
+		args = append(args, "-v")
+	} else {
+		args = append(args, "-t", "uv=true")
+	}
+	return append(args, dev)
+}
+
+// HMACSecret tries devices in turn; a key without the credential is
+// skipped.
+func (c *CLI) HMACSecret(ctx context.Context, req AssertRequest) (*secret.Buffer, error) {
+	if err := validRPID(req.RPID); err != nil {
+		return nil, err
+	}
+	if len(req.CredID) == 0 || len(req.CredID) > maxCredID {
+		return nil, errors.New("credential ID is empty or longer than 1024 bytes")
+	}
+	devs, err := c.Devices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(devs) == 0 {
+		return nil, ErrNoDevice
+	}
+	last := error(ErrNoDevice)
+	for _, d := range devs {
+		out, err := c.assertOne(ctx, d.Path, req)
+		if err == nil {
+			return out, nil
+		}
+		last = err
+		if !Fallback(err) {
+			return nil, err
+		}
+	}
+	return nil, last
+}
+
+func (c *CLI) assertOne(ctx context.Context, dev string, req AssertRequest) (*secret.Buffer, error) {
+	var cdh [32]byte
+	if _, err := io.ReadFull(rand.Reader, cdh[:]); err != nil {
+		return nil, err
+	}
+	if len(req.RPID) > 256 {
+		return nil, errors.New("rp_id longer than 256 bytes")
+	}
+	in, err := secret.NewLocked(4096)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Destroy()
+	w := in.Bytes()[:0]
+	w = appendB64(w, cdh[:])
+	w = append(w, req.RPID...)
+	w = append(w, '\n')
+	w = appendB64(w, req.CredID)
+	w = appendB64(w, req.Salt[:])
+
+	var res *secret.Buffer
+	err = c.run(ctx, c.AssertPath, AssertArgs(dev, req.PIN), w, func(lines [][]byte) error {
+		// cdh, rp_id, authdata, signature, hmac-secret (non-resident credential).
+		if len(lines) != 5 {
+			return fmt.Errorf("%w: %d lines, expected 5", ErrProtocol, len(lines))
+		}
+		if string(lines[1]) != req.RPID {
+			return fmt.Errorf("%w: rp_id in response differs", ErrProtocol)
+		}
+		buf := secret.New(base64.StdEncoding.DecodedLen(len(lines[4])))
+		n, err := base64.StdEncoding.Decode(buf.Bytes(), lines[4])
+		if err != nil || n != 32 {
+			buf.Destroy()
+			return fmt.Errorf("%w: hmac-secret is not 32 bytes", ErrProtocol)
+		}
+		res = secret.New(32)
+		copy(res.Bytes(), buf.Bytes()[:32])
+		buf.Destroy()
+		return nil
+	})
+	secret.Wipe(w)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func appendB64(dst, src []byte) []byte {
+	n := base64.StdEncoding.EncodedLen(len(src))
+	start := len(dst)
+	if start+n+1 > cap(dst) {
+		grown := make([]byte, start, start+n+1+256)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:start+n+1]
+	base64.StdEncoding.Encode(dst[start:start+n], src)
+	dst[start+n] = '\n'
+	return dst
+}
+
+// CredArgs returns the fido2-cred arguments: hmac-secret, credProtect=uv-required (3),
+// user verification, non-resident credential.
+func CredArgs(dev string) []string {
+	return []string{"-M", "-h", "-v", "-c", "3", dev, "es256"}
+}
+
+// MakeCredential creates a credential on the only inserted key.
+func (c *CLI) MakeCredential(ctx context.Context, req CredentialRequest) (Credential, error) {
+	if err := validRPID(req.RPID); err != nil {
+		return Credential{}, err
+	}
+	if req.UserName == "" || strings.ContainsAny(req.UserName, "\n\x00") || len(req.UserID) == 0 {
+		return Credential{}, errors.New("invalid user name or user ID")
+	}
+	devs, err := c.Devices(ctx)
+	if err != nil {
+		return Credential{}, err
+	}
+	switch len(devs) {
+	case 0:
+		return Credential{}, ErrNoDevice
+	case 1:
+	default:
+		return Credential{}, errors.New("more than one key inserted: leave one")
+	}
+	var cdh [32]byte
+	if _, err := io.ReadFull(rand.Reader, cdh[:]); err != nil {
+		return Credential{}, err
+	}
+	var in []byte
+	in = appendB64(in, cdh[:])
+	in = append(in, req.RPID+"\n"+req.UserName+"\n"...)
+	in = appendB64(in, req.UserID)
+	var cred Credential
+	err = c.run(ctx, c.CredPath, CredArgs(devs[0].Path), in, func(lines [][]byte) error {
+		if len(lines) < 6 {
+			return fmt.Errorf("%w: %d lines, expected at least 6", ErrProtocol, len(lines))
+		}
+		id, err := base64.StdEncoding.DecodeString(string(lines[4]))
+		if err != nil || len(id) == 0 {
+			return fmt.Errorf("%w: credential ID", ErrProtocol)
+		}
+		cred = Credential{ID: id, Device: devs[0]}
+		return nil
+	})
+	return cred, err
+}

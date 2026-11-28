@@ -1,0 +1,169 @@
+package app
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+
+	"github.com/spasontis/keyer/internal/config"
+	"github.com/spasontis/keyer/internal/ipc"
+	"github.com/spasontis/keyer/internal/journal"
+	"github.com/spasontis/keyer/internal/vault"
+	"github.com/spasontis/keyer/internal/watch"
+)
+
+// Watch runs the watcher service. Any setup error closes everything and
+// returns the error: without a watcher open refuses.
+func (a *App) Watch(ctx context.Context) error {
+	return a.watch(ctx, nil)
+}
+
+// watch takes ready, called once the socket is listening (tests).
+func (a *App) watch(ctx context.Context, ready func(*watch.Watcher)) error {
+	var j journal.Writer = journal.Discard{}
+	failClosed := func(err error) error {
+		if cerr := a.closeEverything(context.Background(), "watch-fail", false, j); cerr != nil {
+			a.say("error: close: %v", cerr)
+		}
+		return err
+	}
+	l, err := a.layout()
+	if err != nil {
+		return failClosed(err)
+	}
+	if err := l.EnsureDirs(); err != nil {
+		return failClosed(err)
+	}
+	jj, closeJ, err := a.journal(l)
+	if err != nil {
+		return failClosed(err)
+	}
+	defer closeJ()
+	j = jj
+
+	keys, err := config.LoadKeyList(l.Keys())
+	if err != nil {
+		return failClosed(err)
+	}
+	ids, err := keys.IDs()
+	if err != nil {
+		return failClosed(err)
+	}
+	pres, err := a.P.Presence()
+	if err != nil {
+		return failClosed(err)
+	}
+	notif, err := a.P.Notifier()
+	if err != nil {
+		return failClosed(err)
+	}
+	pinger, err := a.P.Pinger()
+	if err != nil {
+		return failClosed(err)
+	}
+	guard, err := a.P.IPC()
+	if err != nil {
+		return failClosed(err)
+	}
+
+	w := &watch.Watcher{
+		Presence: pres, Notifier: notif, Pinger: pinger, IDs: ids,
+		Journal: j, Log: a.Err,
+		Close: func(ctx context.Context, reason string) error {
+			return a.closeEverything(ctx, reason, reason == "watch-start", j)
+		},
+	}
+	srv := &ipc.Server{Path: l.Socket(), Guard: guard, Handler: ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ipc.Response {
+		st := w.Status()
+		resp := ipc.Response{OK: true, Healthy: st.Healthy, KeyPresent: st.KeyPresent, Registered: st.Registered, CloseFailed: st.CloseFailed}
+		switch req.Op {
+		case ipc.OpPing, ipc.OpStatus:
+		case ipc.OpRegister:
+			if err := a.checkRegister(ctx, l, req); err != nil {
+				return ipc.Response{Error: err.Error()}
+			}
+			if err := w.Register(req.Place); err != nil {
+				return ipc.Response{Error: err.Error()}
+			}
+			resp.Registered = w.Status().Registered
+		default:
+			return ipc.Response{Error: fmt.Sprintf("unknown operation %q", req.Op)}
+		}
+		return resp
+	})}
+	if err := srv.Listen(); err != nil {
+		return failClosed(fmt.Errorf("watcher socket: %w", err))
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
+	if ready != nil {
+		ready(w)
+	}
+	runErr := make(chan error, 1)
+	go func() { runErr <- w.Run(ctx) }()
+
+	select {
+	case err := <-runErr:
+		cancel()
+		return err
+	case err := <-serveErr:
+		// The socket failed: open is no longer checked, so everything is closed.
+		cancel()
+		rerr := <-runErr
+		if err == nil {
+			err = errors.New("watcher socket closed")
+		}
+		return errors.Join(fmt.Errorf("watcher socket: %w", err), rerr)
+	}
+}
+
+// ErrForeignPlace means the place of the open command differs from the place the watcher sees.
+var ErrForeignPlace = errors.New("watcher cannot see this vault: command and service directories differ (XDG_DATA_HOME and similar)")
+
+// checkRegister verifies that the requested place exists in the watcher
+// layout, its root matches the open command root after resolving links, the
+// header vault_id is the same, and the watcher sees the vault as open.
+// Otherwise it refuses: open then closes a vault that the watcher would not
+// close on key removal.
+func (a *App) checkRegister(ctx context.Context, l config.Layout, req ipc.Request) error {
+	if err := config.ValidPlace(req.Place); err != nil {
+		return err
+	}
+	if req.Root == "" || req.VaultID == "" {
+		return fmt.Errorf("%w: request has no place root or vault_id", ErrForeignPlace)
+	}
+	own, err := l.PlaceRoot(req.Place)
+	if err != nil {
+		return err
+	}
+	if !samePath(own, req.Root) {
+		return fmt.Errorf("%w: command has %s, service has %s", ErrForeignPlace, req.Root, own)
+	}
+	p, h, err := a.placeWithHeader(l, req.Place)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrForeignPlace, err)
+	}
+	if hex.EncodeToString(h.VaultID) != req.VaultID {
+		return fmt.Errorf("%w: vault_id differs", ErrForeignPlace)
+	}
+	st, err := p.v.State(ctx)
+	if err != nil || st != vault.StateOpen {
+		return fmt.Errorf("%w: watcher sees the vault as %v", ErrForeignPlace, st)
+	}
+	return nil
+}
+
+func samePath(a, b string) bool {
+	ra, err1 := filepath.EvalSymlinks(a)
+	rb, err2 := filepath.EvalSymlinks(b)
+	if err1 != nil || err2 != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return ra == rb
+}

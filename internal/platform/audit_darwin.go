@@ -1,0 +1,66 @@
+package platform
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/spasontis/keyer/internal/closer"
+	"github.com/spasontis/keyer/internal/secret"
+)
+
+// Audit checks memory locking, swap encryption (sysctl vm.swapusage) and
+// the password after display sleep (sysadminctl -screenLock status).
+func (Darwin) Audit(ctx context.Context) []Finding {
+	var out []Finding
+	lim := memlockLimit()
+	if err := secret.ProbeLock(secret.MaxLocked); err != nil {
+		out = append(out, Finding{What: "memory locking", Err: fmt.Errorf("%w; RLIMIT_MEMLOCK %s", err, lim)})
+	} else {
+		out = append(out, Finding{What: "memory locking", OK: fmt.Sprintf("%d KiB locked, RLIMIT_MEMLOCK %s", secret.MaxLocked>>10, lim)})
+	}
+	if enc, err := swapEncrypted(); err != nil {
+		out = append(out, Finding{What: "swap", Err: err})
+	} else if !enc {
+		out = append(out, Finding{What: "swap", Err: errors.New("vm.swapusage: swap not encrypted")})
+	} else {
+		out = append(out, Finding{What: "swap", OK: "encrypted"})
+	}
+	if err := (closer.PMSetLocker{}).Check(ctx); err != nil {
+		out = append(out, Finding{What: "password after display sleep", Err: fmt.Errorf("%w; set \"Require password: immediately\"", err)})
+	} else {
+		out = append(out, Finding{What: "password after display sleep", OK: "required immediately"})
+	}
+	out = append(out, Finding{What: "key removal", Warn: "no IOKit events: removal is detected by a 1 s poll counting listed devices; replacing a key with another listed device faster than the poll is not detected"})
+	return out
+}
+
+func memlockLimit() string {
+	var r unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &r); err != nil {
+		return "unknown: " + err.Error()
+	}
+	if r.Cur == unix.RLIM_INFINITY {
+		return "unlimited"
+	}
+	return fmt.Sprintf("%d KiB", r.Cur>>10)
+}
+
+// swapEncrypted reads the xsu_encrypted field of struct xsw_usage: three
+// uint64, a uint32 page size, boolean_t (int32). amd64 and arm64 are
+// little-endian.
+func swapEncrypted() (bool, error) {
+	b, err := unix.SysctlRaw("vm.swapusage")
+	if err != nil {
+		return false, fmt.Errorf("vm.swapusage: %w", err)
+	}
+	if len(b) < 32 {
+		return false, fmt.Errorf("vm.swapusage: %d bytes, expected 32", len(b))
+	}
+	return binary.LittleEndian.Uint32(b[28:32]) != 0, nil
+}
+
+var _ Auditor = Darwin{}

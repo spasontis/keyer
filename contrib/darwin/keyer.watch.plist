@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for the Keyer watcher: keyer watch in the user's graphical
+  session. The paths are fictitious: replace /opt/keyer/bin/keyer and
+  /Users/example with real ones. launchd does not expand ~ or variables.
+
+  Install without administrator rights:
+    cp keyer.watch.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keyer.watch.plist
+  Stop (the watcher closes all vaults on stop):
+    launchctl bootout gui/$(id -u)/keyer.watch
+
+  KeepAlive restarts the watcher after a crash or a watchdog exit; watcher
+  start closes all open vaults. launchd has no service heartbeat like
+  systemd WatchdogSec: a hang is caught by the in-process watchdog.
+  ExitTimeOut is the time between SIGTERM and SIGKILL on stop, with margin
+  for the close sequence: closer.MaxDuration is 45 s for one vault, 65 s
+  for two, 85 s for three.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>keyer.watch</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/keyer/bin/keyer</string>
+		<string>watch</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>ExitTimeOut</key>
+	<integer>120</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>StandardOutPath</key>
+	<string>/Users/example/Library/Logs/keyer/watch.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/example/Library/Logs/keyer/watch.log</string>
+</dict>
+</plist>

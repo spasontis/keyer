@@ -1,0 +1,30 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  english-only:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No Cyrillic in tree
+        run: .githooks/no-cyrillic tree HEAD
+      - name: No Cyrillic in pushed commit messages
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        run: .githooks/no-cyrillic log "${{ github.event.before }}..${{ github.sha }}"
+  go:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: gofmt -l . && test -z "$(gofmt -l .)"
+        shell: bash
+      - run: go vet ./...
+      - run: go test -race ./...

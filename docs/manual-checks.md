@@ -1,0 +1,252 @@
+# Manual checks
+
+Steps that automated tests cannot perform: touching a real FIDO2 key, key
+removal, a second key, steps that need root or administrator rights, locking
+a live session. The automated tests (`go test -race ./...`, the
+`TestLinuxSandboxClose` sandbox) substitute the key, the vault and the screen
+and do not cover these cases.
+
+WARNING: a full close (`keyer close all`, key removal, watcher stop) locks
+the screen and clears the SSH agent (`ssh-add -D`). Before steps that close,
+save work and have a way to load keys back into the agent.
+
+WARNING: the first runs use the test place `test` with a fake client (a copy
+of `sleep` in a temp directory), not real profiles. Real profiles are moved
+into a vault only after all steps below pass.
+
+Conventions: "Expected" is the result for which the step passes; any
+deviation is recorded together with the command output. Key labels below are
+`key-1` and `key-2`, the place is `test`.
+
+## 0. Before checking (any development machine)
+
+1. Static analysis and vulnerabilities, pinned versions:
+
+       for os in linux darwin windows; do GOOS=$os go run honnef.co/go/tools/cmd/staticcheck@2024.1.1 ./...; done
+       go run golang.org/x/vuln/cmd/govulncheck@v1.1.3 ./...
+
+   Expected: staticcheck reports nothing for all three OSes; govulncheck
+   prints "No vulnerabilities found".
+2. Builds for the target OSes:
+
+       GOOS=linux  GOARCH=amd64 go build -o keyer-linux-amd64 ./cmd/keyer
+       GOOS=darwin GOARCH=arm64 go build -o keyer-darwin-arm64 ./cmd/keyer
+       GOOS=windows GOARCH=amd64 go build -o keyer-windows-amd64.exe ./cmd/keyer
+
+   Expected: three binaries, no build errors.
+3. Fake client for the test place: a copy of `sleep` (on Windows, any small
+   program with a window) in a separate directory; its path goes into the
+   settings of vault `test`, as in `docs/settings.example.json`.
+
+## 1. Linux
+
+### 1.1. Setup (root, once)
+
+1. Packages: `sudo apt install gocryptfs fido2-tools`.
+   Expected: `keyer check --no-touch` prints "OK      vault backend
+   gocryptfs: available".
+2. Integration test with real gocryptfs:
+
+       go test -tags integration -run Integration -v ./internal/vault
+
+   Expected: PASS; the test creates, opens and closes a vault in a temp
+   directory, checks mount point mode 0500, refusal with a wrong password and
+   `-u -z` with a holder.
+3. Key access without root: `ls -l /dev/hidraw*` with the key inserted.
+   Expected: the key device has a user ACL (uaccess rule
+   `60-fido-id.rules`), `fido2-token -L` lists the key without sudo.
+
+### 1.2. Key and touch
+
+1. Only `key-1` inserted: `keyer key add key-1`.
+   Expected: a touch prompt, then fingerprint or PIN; an entry in
+   `~/.config/keyer/keys.json`, `key-add` in the journal.
+2. Both keys inserted: `keyer key add key-2`.
+   Expected: refusal "more than one key inserted: leave one". Then leave only
+   `key-2` and repeat. Expected: a second entry in `keys.json`.
+3. `keyer check --key key-1` with a touch.
+   Expected: all items OK except "watcher" (not started yet); the first 12
+   characters of the output digest are printed. Record the digest: it must
+   match on macOS and Windows.
+4. Device list: `keyer check --no-touch` without `devices` in `keys.json`.
+   Expected: "OK      device list: built-in default, USB IDs 5". With a key
+   from another vendor: add its `vendor` and `product` from `lsusb` to
+   `devices` (`docs/keys.example.json`); `keyer check --no-touch` then prints
+   "device list: keys.json", "FIDO2 key" finds the key, and removing it
+   closes the vault as in 1.4.
+4. The same without a touch (wait for the timeout).
+   Expected: ERROR for the assertion on timeout; `check-request` and
+   `check-result` with result `error` in the journal.
+
+### 1.3. Watcher
+
+1. Adjust the paths in `contrib/linux/keyer-watch.service` (lines marked
+   WARNING), install:
+
+       install -m 0644 contrib/linux/keyer-watch.service ~/.config/systemd/user/
+       systemctl --user daemon-reload
+       systemctl --user enable --now keyer-watch.service
+
+   Expected: `systemctl --user status keyer-watch` shows active (running);
+   `keyer status` shows "running, key inserted".
+2. Remove the key and wait 60 s.
+   Expected: the service does not restart (`systemctl --user show
+   keyer-watch -p NRestarts` does not grow), the screen is not locked again;
+   `keyer status` shows "running, no key".
+3. `kill -STOP` the main service process (PID from `systemctl --user show
+   keyer-watch -p MainPID`), wait 15 s, then `kill -CONT`.
+   Expected: the systemd watchdog kills the process, `keyer close all` runs
+   (screen locked), the service starts again.
+
+### 1.4. Vault and key removal
+
+1. `keyer init test key-1`.
+   Expected: the recovery phrase is printed (write it on paper); directories
+   `~/.local/share/keyer/test/cipher` and `mnt` (mode 0500).
+2. Both keys inserted: `keyer slot add test key-2` (touch `key-1` to unwrap,
+   then `key-2`).
+   Expected: `keyer.json` has two key slots and a phrase slot.
+3. Write the settings `mnt/.keyer/settings.json` with the fake client, then
+   `keyer open test` (touch) and `keyer run <client>`.
+   Expected: a `fuse.gocryptfs` line with mount point `mnt` in
+   `/proc/self/mountinfo`; the client is running; `open-request` precedes
+   `open-ok` in the journal.
+4. Remove the key.
+   Expected within 1–5 s: the client is terminated (one that ignores SIGTERM —
+   after 3 s), the vault is unmounted, the mount point is 0500, the client
+   link dangles, `ssh-add -l` is empty, the screen is locked. Journal:
+   `key-removed`, `close-start`, steps `clients`, `services`, `vault`, `ssh`,
+   `screen`, `close-done`.
+5. Without the key: `keyer open test`.
+   Expected: refusal "watcher not armed".
+6. Insert `key-2`, `keyer open test`.
+   Expected: the vault opens with a touch of the second key.
+7. `keyer close test`, then `keyer open test --phrase`, type the phrase.
+   Expected: the vault opens with the phrase; `keyer close all` closes it and
+   locks the screen.
+8. `keyer open test --pin` (the PIN is typed into `fido2-assert` in the
+   terminal).
+   Expected: the vault opens. If a correct PIN yields `FIDO_ERR_PIN_INVALID`,
+   record the output (`docs/design.md`, §11, item 4).
+
+### 1.5. Screen lock in a live session
+
+1. `keyer close all` from a terminal in a GNOME Wayland session.
+   Expected: the screen is locked within 1–2 s; `loginctl show-session
+   <session> -p LockedHint` is yes.
+2. The same from the service (remove the key with the service running).
+   Expected: the screen is locked; if `loginctl` fails, the D-Bus fallback
+   `org.freedesktop.ScreenSaver.Lock` is used; the journal has step `screen`
+   with result `ok`.
+
+### 1.6. Second layer: udev rule (root)
+
+1. Replace `USER` in `contrib/linux/70-keyer.rules`, install:
+
+       sudo install -m 0644 contrib/linux/70-keyer.rules /etc/udev/rules.d/
+       sudo udevadm control --reload
+
+2. Check the second layer separately from the first: open `test`, freeze the
+   watcher (`systemctl --user kill -s STOP keyer-watch`), remove the key.
+   Expected: the rule restarts the service, `ExecStopPost` runs
+   `keyer close all`, the vault is locked. If the service did not restart,
+   run `systemctl --user kill -s CONT keyer-watch` and record the output of
+   `journalctl --user -u keyer-watch`.
+3. A key with a different interface set: `lsusb | grep 1050` — the key PID
+   must be in the list `1050:0120, 0402, 0403, 0406, 0407`.
+   Expected: the PID is in the list; otherwise add it to `devices` in
+   keys.json (`docs/keys.example.json`) and to the udev rule.
+
+## 2. macOS
+
+### 2.1. Setup
+
+1. `brew install libfido2`, then `fido2-token -L`.
+   Expected: the key is listed as `ioreg://…`, vendor 0x1050.
+2. Tests on the Mac: `go test -race ./...`.
+   Expected: PASS for all packages, including `*_darwin_test.go`
+   (sparsebundle with a fake hdiutil, processes, socket with LOCAL_PEERCRED,
+   mlock).
+3. Setting "Require password immediately after sleep or screen saver begins".
+   Expected: `sysadminctl -screenLock status` reports "immediate"; with a
+   password delay the close step `screen` is journaled with result `error`,
+   and `keyer check` reports `ERROR   password after display sleep`.
+
+### 2.2. Key and vault
+
+1. `keyer key add key-1`, `keyer check --key key-1`.
+   Expected: the digest matches Linux (step 1.2.3).
+2. `keyer init test key-1`.
+   Expected: `~/Library/Application Support/keyer/test/cipher.sparsebundle`;
+   `hdiutil info` does not list it; the vault password is not in Keychain
+   (search by the disk image name).
+3. `keyer open test`.
+   Expected: an APFS volume mounted at `mnt`, owned by the user, hidden in
+   Finder and Spotlight; `.metadata_never_index` in its root.
+4. Open the disk image by double-clicking it in Finder while the place is
+   closed.
+   Expected: `keyer status` shows FAILED for the place, `keyer open` refuses
+   until `keyer close test`.
+
+### 2.3. Watcher and removal
+
+1. Adjust the paths in `contrib/darwin/keyer.watch.plist`, load it:
+   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keyer.watch.plist`.
+   Expected: `keyer status` shows "running, key inserted".
+2. Open `test`, start the fake client, remove the key.
+   Expected within 1–5 s: the client is terminated, the disk image is
+   detached (`hdiutil info` is empty), `ssh-add -l` is empty, the display is
+   off and locked with a password.
+3. A key with the full interface set: `ioreg -r -c IOUSBHostDevice -l | grep
+   -E 'idVendor|idProduct'`.
+   Expected: idVendor 4176 (0x1050), idProduct in the default list.
+
+## 3. Windows
+
+### 3.1. Setup (administrator, once)
+
+1. Install Dokany and cppcryptfs (signed releases) and the built-in OpenSSH.
+   Expected: `keyer check --no-touch` reports the vault backend as
+   available.
+2. Tests on Windows: `go test ./...`.
+   Expected: PASS, including the fake cppcryptfsctl, the holder process, the
+   socket and Harden.
+
+### 3.2. Key
+
+1. Credentials are not created on Windows: copy `keys.json` from Linux or
+   macOS to `%LOCALAPPDATA%\keyer\`.
+2. `keyer check --key key-1`.
+   Expected: the Windows Hello dialog asks for a touch and fingerprint or
+   PIN; the digest matches Linux. On mismatch, record the API version
+   (`WebAuthNGetApiVersionNumber`) and the output: raw-salt flag handling may
+   differ (`docs/design.md`, §11, item 1).
+3. Both keys in the key list, only `key-2` inserted: `keyer open test`.
+   Expected: the system dialog appears for each slot in turn (known
+   limitation: Windows does not distinguish a cancel from a foreign key).
+
+### 3.3. Watcher, vault, removal
+
+1. Import the task: `schtasks /Create /XML contrib\windows\keyer-watch.xml /TN
+   keyer-watch` after adjusting the paths.
+   Expected: the task starts at logon; `keyer status` shows "running".
+   Watcher console window: closing the window closes the vaults.
+2. Copy the vault `test` from Linux (gocryptfs format) or create it with
+   `keyer init test` while the watcher is running.
+   Expected: without the watcher, `init` and `open` refuse.
+3. `keyer open test`.
+   Expected: a Dokany volume in directory `mnt`; the password is not visible
+   in the cppcryptfs process arguments (Task Manager, "Command line" column).
+4. Remove the key.
+   Expected within 1–5 s: the client window received a close, the process is
+   terminated after 3 s, the volume is unmounted, `ssh-add -l` is empty, the
+   workstation is locked.
+5. End the watcher process in Task Manager.
+   Expected: cppcryptfs exits with it, volumes are unmounted.
+
+## 4. Result
+
+For each OS record: date, OS version, key model and PID, number of the step
+with a deviation, command output and the journal line. Passed steps are
+reflected in `docs/design.md`, §11 (Open items: on-device checks), by
+removing the corresponding item.

@@ -1,0 +1,181 @@
+// Keyer unlocks session vaults with a FIDO2 key touch and closes them when
+// the key is removed.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/spasontis/keyer/internal/app"
+	"github.com/spasontis/keyer/internal/platform"
+)
+
+const usage = `keyer — key-bound session vaults
+
+  keyer check [--no-touch] [--key <label>]   read-only checks, nothing written to the key
+  keyer key add <label>                      FIDO2 credential on the inserted key
+  keyer init <place> [<key label>]           create a vault: key slot and recovery phrase
+  keyer enroll <place> <key label> [--phrase]
+                                             create a vault or add a slot for a second key
+  keyer slot add <place> <label> [--phrase]  add a key slot
+  keyer slot remove <place> <label> [--phrase]
+                                             remove a slot
+  keyer open <place> [--pin|--phrase]        open a vault by key touch
+  keyer close [all|<place>]                  stop clients and services, close vaults, SSH, lock screen
+  keyer run <client> [args]                  start a client from an open vault
+  keyer watch                                key removal watcher
+  keyer status                               vault and watcher state
+
+Secrets are not accepted as arguments or environment variables: the phrase
+is typed into the terminal or piped to stdin.
+`
+
+// errUsage is an argument error, exit code 2.
+var errUsage = errors.New("invalid arguments")
+
+func main() {
+	// SIGHUP (terminal window closed) also cancels the command: without the
+	// handler it would end the process without cleanup, and open would leave
+	// the empty mount point at mode 0700.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	err := dispatch(ctx, app.New(platform.Current()), os.Args[1:], os.Stderr)
+	stop()
+	switch {
+	case err == nil:
+	case errors.Is(err, errUsage):
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	default:
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// flags separates the allowed flags from positional arguments. A flag with
+// a value is written as "--key label".
+func flags(args []string, bools []string, values []string) (pos []string, b map[string]bool, v map[string]string, err error) {
+	b, v = map[string]bool{}, map[string]string{}
+	isIn := func(s string, list []string) bool {
+		for _, x := range list {
+			if x == s {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		s := args[i]
+		switch {
+		case s == "--":
+			return append(pos, args[i+1:]...), b, v, nil
+		case isIn(s, bools):
+			b[s] = true
+		case isIn(s, values):
+			if i+1 >= len(args) {
+				return nil, nil, nil, fmt.Errorf("%w: %s requires a value", errUsage, s)
+			}
+			v[s] = args[i+1]
+			i++
+		case len(s) > 1 && s[0] == '-':
+			return nil, nil, nil, fmt.Errorf("%w: unknown flag %s", errUsage, s)
+		default:
+			pos = append(pos, s)
+		}
+	}
+	return pos, b, v, nil
+}
+
+func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "check":
+		pos, b, v, err := flags(rest, []string{"--no-touch"}, []string{"--key"})
+		if err != nil || len(pos) != 0 {
+			return errUsage
+		}
+		return a.Check(ctx, app.CheckOptions{Touch: !b["--no-touch"], Key: v["--key"]})
+	case "key":
+		if len(rest) != 2 || rest[0] != "add" {
+			return errUsage
+		}
+		return a.KeyAdd(ctx, rest[1])
+	case "init":
+		pos, _, _, err := flags(rest, nil, nil)
+		if err != nil || len(pos) < 1 || len(pos) > 2 {
+			return errUsage
+		}
+		label := ""
+		if len(pos) == 2 {
+			label = pos[1]
+		}
+		return a.Init(ctx, pos[0], label)
+	case "enroll":
+		pos, b, _, err := flags(rest, []string{"--phrase"}, nil)
+		if err != nil || len(pos) < 1 || len(pos) > 2 {
+			return errUsage
+		}
+		label := ""
+		if len(pos) == 2 {
+			label = pos[1]
+		}
+		return a.Enroll(ctx, pos[0], label, b["--phrase"])
+	case "slot":
+		if len(rest) < 1 {
+			return errUsage
+		}
+		pos, b, _, err := flags(rest[1:], []string{"--phrase"}, nil)
+		if err != nil || len(pos) != 2 {
+			return errUsage
+		}
+		switch rest[0] {
+		case "add":
+			return a.SlotAdd(ctx, pos[0], pos[1], b["--phrase"])
+		case "remove":
+			return a.SlotRemove(ctx, pos[0], pos[1], b["--phrase"])
+		}
+		return errUsage
+	case "open":
+		pos, b, _, err := flags(rest, []string{"--pin", "--phrase"}, nil)
+		if err != nil || len(pos) != 1 {
+			return errUsage
+		}
+		return a.Open(ctx, pos[0], app.OpenOptions{PIN: b["--pin"], Phrase: b["--phrase"]})
+	case "close":
+		if len(rest) > 1 {
+			return errUsage
+		}
+		target := ""
+		if len(rest) == 1 {
+			target = rest[0]
+		}
+		// Close is not interrupted by a signal: it is itself the response to a failure.
+		return a.Close(context.WithoutCancel(ctx), target)
+	case "run":
+		if len(rest) < 1 {
+			return errUsage
+		}
+		return a.Run(ctx, rest[0], rest[1:])
+	case "watch":
+		if len(rest) != 0 {
+			return errUsage
+		}
+		return a.Watch(ctx)
+	case "status":
+		if len(rest) != 0 {
+			return errUsage
+		}
+		return a.Status(ctx)
+	case "help", "-h", "--help":
+		fmt.Fprint(stderr, usage)
+		return nil
+	}
+	return errUsage
+}

@@ -1,0 +1,82 @@
+# Keyer
+
+Keyer unlocks encrypted session vaults with a touch on a FIDO2 hardware key
+(hmac-secret extension) and locks them again when the key is removed.
+Linux, macOS and Windows. Written in Go, no cgo.
+
+## Supported devices
+
+Any FIDO2 authenticator with the `hmac-secret` extension and user verification
+(PIN or built-in fingerprint) is the target. Tested:
+
+| Device | Firmware | Status |
+|---|---|---|
+| YubiKey C Bio — FIDO Edition | 5.8.0 | hmac-secret by touch verified on Linux |
+
+The removal watcher matches USB vendor and product IDs from the settings file;
+the built-in default list covers Yubico FIDO devices only.
+
+## Repository scope
+
+- Code only. No secrets, PINs, salts, machine paths or user settings.
+- Settings (protected places, paths, vault labels) live in a file inside the vault.
+- Built binaries for each OS are stored in the public part of each vault (`tools/`).
+- English only. Cyrillic is rejected by the hooks in `.githooks/` and by CI.
+
+## Commands (v0)
+
+- `keyer check` — read-only checks: FIDO tools, inserted key, vault backend,
+  watcher, memory locking (RLIMIT_MEMLOCK), swap encryption and hibernation
+  (Linux, macOS), password after display sleep (macOS), mount point modes.
+- `keyer key add <label>` — create a non-resident FIDO2 credential on the
+  inserted key (touch) and add it to the key list. Linux and macOS only.
+- `keyer init <place>` — create a vault: master key, one slot per listed key
+  (touch each), recovery phrase, container.
+- `keyer slot add|remove <place> <label>` — add or remove a key slot.
+- `keyer enroll <place> <label>` — `init` with this key if the place does not
+  exist, otherwise add a slot for it.
+- `keyer open <place> [--pin|--phrase]` — open a vault by touch; fallbacks are
+  the PIN typed into the libfido2 tool or the recovery phrase.
+- `keyer close [all|<place>]` — stop clients and services, close the vault,
+  drop SSH sessions and agent keys, lock the screen.
+- `keyer run <client>` — start a client after checking the vault label.
+- `keyer watch` — key removal watcher (user service).
+- `keyer status` — vault and watcher state.
+
+Design, per-OS choices and the threat model: `docs/design.md`.
+Manual verification steps with a real key: `docs/manual-checks.md`.
+Examples with fictional values: `docs/settings.example.json`, `docs/keys.example.json`.
+
+WARNING: unencrypted swap or an unencrypted system disk weakens protection:
+pages of vault clients can reach the disk in plain text. `keyer check`
+reports an error in that case.
+
+WARNING: macOS has no removal events without cgo; a 1 s poll compares the
+number of inserted keys. Swapping one listed key for another within one poll
+interval is not detected.
+
+## Build
+
+    go build ./cmd/keyer
+    GOOS=darwin GOARCH=arm64 go build ./cmd/keyer
+    GOOS=windows GOARCH=amd64 go build ./cmd/keyer
+
+## Development
+
+    git config core.hooksPath .githooks
+
+Before each commit: `gofmt -l .` is empty, `go vet ./...` and `go build ./...`
+pass for linux, darwin, windows × amd64, arm64, `go test -race ./...` passes.
+
+## Status
+
+Core, commands and platform parts (vault, watcher, processes, screen lock,
+memory hardening, socket peer check) are written for all three OS. Build and
+`go vet` pass for three OS and two architectures; `go test -race ./...` and the
+close sandbox run on Linux with fake key, vault and screen. OS calls on macOS
+and Windows have not been run yet. On Windows no credential is created on the
+key: `keys.json` is copied from Linux or macOS.
+
+## License
+
+MIT

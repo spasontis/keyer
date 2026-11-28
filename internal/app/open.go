@@ -1,0 +1,217 @@
+package app
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/spasontis/keyer/internal/fido"
+	"github.com/spasontis/keyer/internal/ipc"
+	"github.com/spasontis/keyer/internal/journal"
+	"github.com/spasontis/keyer/internal/keyslot"
+	"github.com/spasontis/keyer/internal/secret"
+	"github.com/spasontis/keyer/internal/vault"
+)
+
+// OpenOptions selects the fallback open paths.
+type OpenOptions struct {
+	// PIN makes the libfido2 tool in the terminal or the system dialog ask for the PIN.
+	PIN bool
+	// Phrase reads the recovery phrase from the terminal or a stdin pipe.
+	Phrase bool
+}
+
+// ErrNotArmed means the watcher is not armed to accept an open vault.
+var ErrNotArmed = errors.New("open refused: watcher not armed or no key")
+
+// Open opens the vault of a place. Order: process hardening, journal,
+// watcher, header, journal entry, key request, header MAC check, mount,
+// vault label, watcher registration. A failure after mount closes the vault.
+func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) {
+	if o.PIN && o.Phrase {
+		return errors.New("--pin and --phrase are mutually exclusive")
+	}
+	if err := a.P.Harden(); err != nil {
+		return fmt.Errorf("process hardening: %w", err)
+	}
+	l, err := a.layout()
+	if err != nil {
+		return err
+	}
+	j, closeJ, err := a.journal(l)
+	if err != nil {
+		return err
+	}
+	defer closeJ()
+	fail := func(slot string, e error) error {
+		_ = j.Write(journal.Entry{Event: journal.OpenFail, Place: name, Slot: slot, Result: journal.ResultError, Detail: e.Error()})
+		return e
+	}
+
+	wc, err := a.watcher(l)
+	if err != nil {
+		return fail("", err)
+	}
+	st, err := wc.Call(ctx, ipc.Request{Op: ipc.OpPing})
+	if err != nil {
+		return fail("", err)
+	}
+	if !st.Healthy || !st.KeyPresent {
+		return fail("", ErrNotArmed)
+	}
+
+	p, h, err := a.placeWithHeader(l, name)
+	if err != nil {
+		return fail("", err)
+	}
+	cur, serr := p.v.State(ctx)
+	if serr == nil && cur == vault.StateOpen {
+		if err := vault.CheckID(p.v.MountPoint(), h.VaultID); err != nil {
+			return fail("", err)
+		}
+		if _, err := wc.Call(ctx, registerRequest(p, h)); err != nil {
+			a.emergencyClose(p.v)
+			return fail("", fmt.Errorf("watcher registration: %w; vault closed", err))
+		}
+		a.say("ok: %s already open", name)
+		return nil
+	}
+	if serr != nil || cur == vault.StateFail {
+		return fail("", fmt.Errorf("vault state unknown (FAILED): %v; run keyer close %s first", serr, name))
+	}
+
+	var m *secret.Buffer
+	var slot *keyslot.Slot
+	if o.Phrase {
+		m, slot, err = a.unwrapPhrase(j, name, h)
+	} else {
+		m, slot, err = a.unwrapFIDO(ctx, j, name, h, o.PIN)
+	}
+	label := ""
+	if slot != nil {
+		label = slot.Label
+	}
+	if err != nil {
+		return fail(label, err)
+	}
+	pw, err := keyslot.VaultPassword(m, h.VaultID)
+	m.Destroy()
+	if err != nil {
+		return fail(label, err)
+	}
+	vctx, cancel := context.WithTimeout(ctx, a.vaultTimeout())
+	err = p.v.Open(vctx, pw.Bytes())
+	cancel()
+	pw.Destroy()
+	if err != nil {
+		a.emergencyClose(p.v)
+		return fail(label, fmt.Errorf("mount: %w", err))
+	}
+	if err := vault.CheckID(p.v.MountPoint(), h.VaultID); err != nil {
+		a.emergencyClose(p.v)
+		return fail(label, err)
+	}
+	if _, err := wc.Call(ctx, registerRequest(p, h)); err != nil {
+		a.emergencyClose(p.v)
+		return fail(label, fmt.Errorf("watcher registration: %w; vault closed", err))
+	}
+	if err := j.Write(journal.Entry{Event: journal.OpenOK, Place: name, Slot: label, Result: journal.ResultOK}); err != nil {
+		a.emergencyClose(p.v)
+		return fmt.Errorf("journal: %w; vault closed", err)
+	}
+	a.say("ok: %s opened (%s)", name, label)
+	return nil
+}
+
+// registerRequest registers an open place with its root and vault_id: the
+// watcher uses them to verify that it sees the same vault.
+func registerRequest(p *place, h *keyslot.Header) ipc.Request {
+	return ipc.Request{Op: ipc.OpRegister, Place: p.spec.Place, Root: p.spec.Root, VaultID: hex.EncodeToString(h.VaultID)}
+}
+
+// emergencyClose runs a graceful, then a forced close without the close sequence.
+func (a *App) emergencyClose(v vault.Vault) {
+	ctx, cancel := context.WithTimeout(context.Background(), a.vaultTimeout())
+	defer cancel()
+	if err := v.Close(ctx, false); err == nil {
+		if st, err := v.State(ctx); err == nil && st == vault.StateClosed {
+			return
+		}
+	}
+	if err := v.Close(ctx, true); err != nil {
+		a.say("error: vault %s not closed: %v", v.Name(), err)
+	}
+}
+
+// requestHMAC writes the request to the journal with fsync and only then
+// queries the key. If the write fails, there is no request.
+func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, req fido.AssertRequest) (*secret.Buffer, error) {
+	if err := j.Write(journal.Entry{Event: event, Place: name, Slot: label, Cred: credTag(req.CredID)}); err != nil {
+		return nil, fmt.Errorf("journal: %w; key not queried", err)
+	}
+	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
+	defer cancel()
+	return auth.HMACSecret(tctx, req)
+}
+
+func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool) (*secret.Buffer, *keyslot.Slot, error) {
+	slots := h.SlotsOf(keyslot.KindFIDO2)
+	if len(slots) == 0 {
+		return nil, nil, errors.New("header has no key slots: use --phrase")
+	}
+	if pin {
+		if f, ok := a.In.(*os.File); !ok || !a.isTerminal(f) {
+			return nil, nil, errors.New("--pin requires a terminal: the PIN is entered into the libfido2 tool")
+		}
+	}
+	auth, err := a.listedAuthenticator()
+	if err != nil {
+		return nil, nil, err
+	}
+	a.say("Touch key (%s)", name)
+	var last error = fido.ErrNoCredentials
+	for _, s := range slots {
+		out, err := a.requestHMAC(ctx, j, journal.OpenRequest, name, auth, s.Label, fido.AssertRequest{
+			RPID: s.RPID, CredID: s.CredID, Salt: fido.PRFSalt(s.PRFInput), PIN: pin,
+		})
+		if err != nil {
+			last = err
+			if fido.Fallback(err) {
+				continue
+			}
+			return nil, s, err
+		}
+		m, err := h.Unwrap(s.ID, out)
+		out.Destroy()
+		if err != nil {
+			return nil, s, err
+		}
+		return m, s, nil
+	}
+	return nil, nil, last
+}
+
+func (a *App) unwrapPhrase(j journal.Writer, name string, h *keyslot.Header) (*secret.Buffer, *keyslot.Slot, error) {
+	slots := h.SlotsOf(keyslot.KindPhrase)
+	if len(slots) == 0 {
+		return nil, nil, errors.New("header has no phrase slot")
+	}
+	s := slots[0]
+	if err := j.Write(journal.Entry{Event: journal.OpenRequest, Place: name, Slot: s.Label}); err != nil {
+		return nil, s, fmt.Errorf("journal: %w", err)
+	}
+	in, err := a.readSecret("Phrase: ", 128)
+	if err != nil {
+		return nil, s, err
+	}
+	e, err := keyslot.ParsePhrase(in.Bytes())
+	in.Destroy()
+	if err != nil {
+		return nil, s, err
+	}
+	defer e.Destroy()
+	m, err := h.Unwrap(s.ID, e)
+	return m, s, err
+}

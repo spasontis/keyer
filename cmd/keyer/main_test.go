@@ -1,0 +1,37 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/spasontis/keyer/internal/app"
+	"github.com/spasontis/keyer/internal/platform"
+)
+
+func TestDispatchUsage(t *testing.T) {
+	a := &app.App{P: platform.Unimplemented{Name: "test"}, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
+	bad := [][]string{
+		nil,
+		{"no-such"},
+		{"open"},
+		{"open", "a", "b"},
+		{"open", "a", "--password", "secret"},
+		{"open", "a", "--pin=1234"},
+		{"close", "a", "b"},
+		{"slot", "move", "a", "b"},
+		{"key", "remove", "a"},
+		{"check", "--key"},
+		{"watch", "extra"},
+	}
+	for _, args := range bad {
+		if err := dispatch(context.Background(), a, args, &bytes.Buffer{}); !errors.Is(err, errUsage) {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	// Valid arguments reach the command: the platform stub refuses.
+	if err := dispatch(context.Background(), a, []string{"open", "a", "--phrase"}, &bytes.Buffer{}); errors.Is(err, errUsage) || err == nil {
+		t.Fatalf("open --phrase: %v", err)
+	}
+}

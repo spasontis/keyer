@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Windows Task Scheduler task: Keyer watcher at user logon.
+
+  Install as the user, without administrator rights:
+    schtasks /Create /TN keyer-watch /XML keyer-watch.xml
+  Start without logging off:
+    schtasks /Run /TN keyer-watch
+  Remove:
+    schtasks /Delete /TN keyer-watch /F
+
+  The program path is an example: %LOCALAPPDATA%\Programs\keyer\keyer.exe.
+  The scheduler expands the variable at start.
+
+  FAILED counts as LOCKED:
+  - the watcher starts cppcryptfs in a job object with kill on close: when
+    the task is ended or the process is killed or crashes, cppcryptfs
+    exits and Dokany unmounts the vault volumes;
+  - an exit with an error (watchdog, poll or device event failure) causes a
+    restart every minute, up to the scheduler limit of 999 times.
+  The scheduler has no service heartbeat like systemd WATCHDOG=1: a hang is
+  caught by the in-process watchdog.
+
+  WARNING: keyer.exe is a console program; starting the task opens a
+  console window. Closing the window stops the watcher and closes the
+  vaults.
+
+  WARNING: if the scheduler fails to parse the file, save it as UTF-16 LE
+  and change the encoding declaration to UTF-16.
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Keyer: key removal watcher. Removing the key closes vaults and SSH and locks the screen.</Description>
+    <URI>\keyer-watch</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%LOCALAPPDATA%\Programs\keyer\keyer.exe</Command>
+      <Arguments>watch</Arguments>
+    </Exec>
+  </Actions>
+</Task>

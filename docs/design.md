@@ -1,0 +1,553 @@
+# Keyer — design
+
+Keyer binds session vaults to a FIDO2 hardware key with the `hmac-secret`
+extension. Any authenticator that supports `hmac-secret` and user
+verification fits the design; the tested device is a YubiKey C Bio — FIDO
+Edition. Keys are recognized by the USB vendor and product IDs of the device
+list in `keys.json`; the built-in default list holds the Yubico FIDO IDs
+(§5.1).
+
+Guarantee: removing the key closes this machine from the moment of removal.
+Server-side sessions and data copied earlier are not closed. Root and malware
+installed before the vault was opened are out of the threat model: such a
+process can replace the watcher or read memory.
+
+## 1. Decisions
+
+| Question | Decision |
+|---|---|
+| hmac-secret | Hybrid without cgo: Linux and macOS use the libfido2 tools `fido2-cred` and `fido2-assert` over pipes; Windows calls `webauthn.dll` through `syscall` |
+| Salt | PRF form everywhere: `SHA-256("WebAuthn PRF" ‖ 0x00 ‖ input)`; identical output on all three OSes and in a browser |
+| Session vault | Linux — gocryptfs (FUSE, no root); macOS — encrypted `hdiutil` sparsebundle; Windows — cppcryptfs (gocryptfs format) |
+| Vault key | One random master key per vault; each hardware key and the recovery phrase wrap it in a separate slot (HKDF-SHA256, AES-256-GCM) |
+| Watcher | Linux — netlink uevent and sysfs polling; macOS — `ioreg` polling; Windows — `CM_Register_Notification` and SetupAPI polling. Watchdog in the process and in the OS service manager |
+| Close | Clients → services → vault → SSH → screen; a failed step does not stop the following ones |
+| Journal | JSON lines outside the vault, written with `fsync` before the key is queried, SHA-256 hash chain, no secrets |
+| Dependencies | Only `golang.org/x/sys` and `golang.org/x/term` |
+
+## 2. Obtaining hmac-secret
+
+### 2.1. Options
+
+| Option | Linux | macOS | Windows | Builds and tests on the development machine |
+|---|---|---|---|---|
+| go-libfido2 (cgo) | yes | yes | yes | Linux only, after installing `libfido2-dev`; no cross-compilation |
+| Pure Go CTAPHID | hidraw, no cgo | IOHIDManager — cgo or loading the framework without cgo | direct HID access to FIDO is blocked without administrator rights | Linux; requires an own PIN/UV protocol implementation (ECDH P-256, salt encryption) |
+| libfido2 tools | `fido2-assert` from the distribution package | `brew install libfido2` | Yubico build, via `windows://hello` | yes: key operation is already verified with these tools |
+| `webauthn.dll` through `syscall` | — | — | yes, `golang.org/x/sys/windows` | compiles with `GOOS=windows`; tested on Windows |
+
+### 2.2. Choice: hybrid
+
+- **Linux and macOS** — libfido2 tools. The input goes to `fido2-assert`
+  stdin, the output is read from stdout; no files or arguments carry secrets.
+  The key was verified with exactly these tools: an assertion requires a
+  touch, `up=false` yields `FIDO_ERR_UP_REQUIRED`.
+- **Windows** — direct call to `WebAuthNAuthenticatorGetAssertion`:
+  `WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS` version 6, field
+  `pHmacSecretSaltValues`, the raw-salt flag is not set. Per `webauthn.h`,
+  without the flag Windows converts the input to the PRF form itself, giving
+  the same output that Keyer computes on Linux. The Yubico build of
+  `fido2-assert.exe` sets the raw-salt flag, so it is used only for
+  cross-checking, not for opening.
+- **Pure Go CTAPHID** — the next step for Linux and macOS, to remove the
+  external tool. The `fido.Authenticator` interface allows replacing the
+  backend without changes to the core.
+
+### 2.3. Credential on the key
+
+- One non-resident credential per hardware key: `hmac-secret`,
+  `credProtect=uv-required`, RP ID `keyer:`. Created with
+  `fido2-cred -M -h -c 3` on Linux or macOS. Windows does not create
+  credentials: `webauthn.dll` ignores hmac-secret without a resident key
+  (libfido2 `winhello.c:446`).
+- The credential ID is not a secret: it is useless without the key itself.
+  The key list (`keys.json`: label, RP ID, credential ID, device list) is
+  copied to other machines as a file. Example: `docs/keys.example.json`.
+- The hmac-secret output depends on UV: the key returns different values for
+  `uv=true` and `uv=false`. Keyer always requires UV (`-t uv=true -t up=true`;
+  on Windows `WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED`).
+- Keyer neither accepts nor stores the PIN. With fingerprints blocked,
+  `keyer open --pin` runs `fido2-assert -v`, and the PIN is typed into the
+  terminal directly to that tool. On Windows the system dialog asks for the
+  PIN.
+
+### 2.4. Verification
+
+- Automated: the tool backend is tested with a fake `fido2-assert` in the
+  test directory (output — HMAC of the salt with a test key); parsing of
+  libfido2 output and errors (`FIDO_ERR_*`) is tested with a case table.
+- `webauthn_windows.go` passes `GOOS=windows go vet` and the build; the call
+  itself is tested manually on Windows.
+- Compatibility: the output for one key and one salt is identical on Linux,
+  macOS and Windows (compared by the first 12 characters of the SHA-256 of the
+  output; the output itself is not printed).
+
+## 3. Session vault
+
+### 3.1. Interface
+
+```go
+type Vault interface {
+    Name() string
+    MountPoint() string
+    State(ctx context.Context) (State, error)        // Closed, Open, Fail; Fail counts as Closed
+    Create(ctx context.Context, password []byte) error
+    Open(ctx context.Context, password []byte) error // password goes to the backend over a pipe
+    Close(ctx context.Context, force bool) error
+}
+```
+
+The backend password is derived from the master key (§4), passed through the
+child process stdin and zeroed by the caller after `Open` and `Create`.
+
+### 3.2. Backends
+
+| OS | Backend | Privileges | Password | Close | Decision |
+|---|---|---|---|---|---|
+| Linux | gocryptfs | no root; package installation needs root once | stdin: with non-terminal stdin gocryptfs reads the password from it (`readpassword.Once`) | `fusermount3 -u`, then `fusermount3 -uz` | chosen |
+| Linux | LUKS file, `cryptsetup` | root on every open, root helper | `--key-file=-` | `cryptsetup close` | rejected: root on every open |
+| macOS | sparsebundle, `hdiutil` | no administrator, built into the system | `-stdinpass` | `hdiutil detach`, then `-force` | chosen |
+| macOS | VeraCrypt + FUSE-T | installation needs administrator | `--stdin` | `--dismount`, `--force` | for containers on SSD, not for the session vault |
+| Windows | cppcryptfs (gocryptfs format) | Dokany needs administrator at installation, opening needs no privileges | cppcryptfs control pipe | `cppcryptfsctl -u`, then `-f` | chosen conditionally (§11, item 2) |
+| Windows | VeraCrypt | driver needs administrator | only the `/p` argument or a keyfile | `/dismount`, `/force` | fallback: keyfile from a named pipe, not verified |
+| Windows | BitLocker VHDX | attaching a VHDX needs administrator | — | — | rejected: administrator on every open |
+
+### 3.3. On-disk layout
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Root | `$XDG_DATA_HOME/keyer/<place>/` | `~/Library/Application Support/keyer/<place>/` | `%LOCALAPPDATA%\keyer\<place>\` |
+| Ciphertext | `cipher/` | `cipher.sparsebundle` | `cipher\` |
+| Mount point | `mnt/` | `mnt/` | `mnt\` or a drive letter |
+| Header | `keyer.json` | `keyer.json` | `keyer.json` |
+| keys.json | `$XDG_CONFIG_HOME/keyer/` | `~/Library/Application Support/keyer/` | `%LOCALAPPDATA%\keyer\` |
+| Watcher socket | `$XDG_RUNTIME_DIR/keyer/` (without the variable — `$XDG_STATE_HOME/keyer/run/`) | `~/Library/Application Support/keyer/.run/` | `%LOCALAPPDATA%\keyer\.run\` |
+| Journal | `$XDG_STATE_HOME/keyer/` | `~/Library/Logs/keyer/` | `%LOCALAPPDATA%\keyer\` |
+
+On macOS and Windows the socket directory name starts with a dot: such a name
+cannot be a place, and the path does not depend on `TMPDIR` or XDG
+variables, so the launchd agent, the scheduled task and the terminal reach the
+same socket.
+
+### 3.4. Empty mount point
+
+- A mount point owned by root with mode 0555 is not possible for gocryptfs:
+  `fusermount3` requires user write access ("user has no write access to
+  mountpoint"). The closed mount point is therefore kept at mode 0500, gets
+  0700 before opening and 0500 again after closing.
+- Client paths are links to subdirectories inside the mount point
+  (`mnt/telegram/tdata`). With the vault closed the link dangles, its parent
+  does not exist, and the client does not create an unprotected profile.
+- Before starting a client, `keyer run <client>` checks that the mount point
+  is a real mount of the expected type (Linux `/proc/self/mountinfo`, macOS
+  `statfs`, Windows `GetVolumeInformation`) and that its root contains
+  `.keyer-id` with the vault ID from the header. Otherwise the client is not
+  started.
+- Spotlight is disabled for the mount point on macOS
+  (`.metadata_never_index`, `-nobrowse` on attach).
+
+## 4. Vault key
+
+### 4.1. Derivation
+
+1. `vault_id` — 16 random bytes; `M` — master key, 32 random bytes. Both are
+   created by `keyer init`; `M` is never written to disk in plaintext.
+2. Hardware key slot: `prf_input` — 32 random bytes per slot.
+   - Salt sent to the key: `salt = SHA-256("WebAuthn PRF" ‖ 0x00 ‖ prf_input)`.
+   - Output: `H = hmac-secret(cred_id, salt)`, 32 bytes.
+   - `KEK = HKDF-SHA256(IKM=H, salt=vault_id, info="keyer/kek/v1" ‖ slot_id)`.
+3. Recovery phrase slot: the phrase is 128 random bits plus 12 check bits,
+   7 groups of 4 Crockford Base32 characters, generated by Keyer, not chosen
+   by a person.
+   `KEK = HKDF-SHA256(IKM=phrase, salt=vault_id, info="keyer/kek-phrase/v1" ‖ slot_id)`.
+   No password stretching is needed: the entropy is 128 bits.
+4. Wrapping: `AES-256-GCM(KEK, 12-byte nonce, M, AAD = canonical header without slots ‖ slot_id ‖ slot kind)`.
+5. Backend password: `base64url(HKDF-SHA256(IKM=M, salt=vault_id, info="keyer/vault-password/v1"))`, 43 characters.
+6. Header MAC: `HMAC-SHA256(HKDF(M, info="keyer/header-mac/v1"), canonical header)`.
+   Replacing, adding or removing a slot is detected on the next open.
+
+HKDF (RFC 5869), HMAC-SHA256 and SHA-256 are implemented in `internal/keyslot`
+(`hkdf.go`, `sha256.go`) with their state in locked memory: `crypto/hmac` and
+`crypto/sha256` keep the key and the input in internal heap buffers without
+zeroing (§8). Tested with RFC 5869, RFC 4231 and FIPS 180-4 vectors and
+against `crypto/hmac` and `crypto/sha256`. AES-256-GCM comes from
+`crypto/aes` and `crypto/cipher`; the key schedule is zeroed after every wrap
+and unwrap (§8).
+
+### 4.2. Two hardware keys and a phrase
+
+- Each key has its own slot with the same `M`; either key opens the vault.
+- `keyer slot add` unwraps `M` with a touch of an already enrolled key, then
+  wraps it with a touch of the new one. Removing a slot does not change `M`: an
+  old header copy in backups still opens with the removed key, its
+  fingerprint or PIN. If `M` leaks, the vault is recreated.
+- Losing the header loses the vault. A copy of `keyer.json` is kept off the
+  machine.
+
+### 4.3. Public part
+
+Only `keyer.json` is stored unencrypted:
+
+```json
+{
+  "format": 1,
+  "vault_id": "base64",
+  "backend": "gocryptfs",
+  "slots": [
+    {"id": "hex8", "kind": "fido2", "label": "key-1", "rp_id": "keyer:",
+     "cred_id": "base64", "prf_input": "base64",
+     "nonce": "base64", "wrapped": "base64"},
+    {"id": "hex8", "kind": "phrase", "label": "recovery",
+     "nonce": "base64", "wrapped": "base64"}
+  ],
+  "mac": "base64"
+}
+```
+
+Next to it, on the unencrypted part of a removable medium: `tools/` (Keyer for
+three OSes), `SHA256SUMS` signed with `ssh-keygen -Y sign` using a FIDO key,
+and short opening instructions. Not stored unencrypted: settings, passwords,
+PIN, phrase, hmac-secret output, `M`.
+
+Unencrypted on the machine, besides `keyer.json`:
+
+- `cipher/` with `gocryptfs.conf` (on macOS — `cipher.sparsebundle`): the
+  number of files and directories, their sizes rounded to the block and
+  modification times are visible;
+- `keys.json` — key labels, `cred_id`, the device list (USB IDs);
+- the journal (§7): time of every open, close and key removal, slot labels,
+  place names, the first 8 characters of SHA-256 of `cred_id`, results of
+  close steps. Service names from the settings and the output of their stop
+  commands are not journaled: a service is recorded by its index in
+  `settings.json` (`service-1`), an error by its exit code; `ControlPath`
+  directories and sockets by index and the number of sockets left open;
+- the OS service log (journald, macOS `log`) — the same `error:` lines as in
+  the terminal.
+
+Settings (clients, links, services, the `ControlPath` directory) are stored
+inside the vault, `mnt/.keyer/settings.json`. Example with placeholder paths:
+`docs/settings.example.json`. The device list is not a vault setting: it is
+in `keys.json` (§5.1, `docs/keys.example.json`).
+
+## 5. Removal watcher
+
+### 5.1. Identification
+
+- A key is present if a device whose USB vendor and product IDs are both in
+  the device list is found. The list is `devices` in `keys.json` (outside
+  the vault, so the watcher reads it while all vaults are closed):
+
+      "devices": [{"vendor": "20a0", "product": "42b1", "name": "..."}]
+
+  `vendor` and `product` are 4 hexadecimal digits, `name` is a display name
+  only. The earlier form `"usb_ids": ["vvvv:pppp"]` is still read and merged
+  with `devices`. An empty or missing list means the built-in default, never
+  "any device": all Yubico PIDs with a FIDO interface, 0x0120, 0x0402,
+  0x0403, 0x0406, 0x0407 (YubiKey 5 factory configuration — OTP+FIDO+CCID,
+  0x0407). The PID changes when interfaces are enabled or disabled, so every
+  PID the key can report goes into the list. A custom list replaces the
+  default one.
+- The same list limits the key backends: on Linux and macOS only listed
+  devices from `fido2-token -L` are queried; on Windows `webauthn.dll`
+  selects the authenticator itself, and the list limits the device count in
+  `keyer check`. On Linux and macOS a key that opens a vault is therefore
+  always one the watcher tracks. WARNING: on Windows the list does not
+  restrict which authenticator answers an assertion; a key outside the list
+  that holds the credential opens a vault, and its removal is not tracked.
+  `keyer check` prints the list source and size (`device list: built-in
+  default, USB IDs 5`). The udev rule of the second layer
+  (`contrib/linux/70-keyer.rules`) holds its own copy of the list and is
+  edited together with `keys.json`.
+- Any removal event for such a device closes all vaults. Telling one key from
+  another is not needed: the USB descriptor has no serial number.
+- macOS, without events: polling counts listed devices (`IOUSBHostDevice`
+  objects; interfaces are not counted). A lower count between polls triggers
+  close, even if the second key is still inserted. WARNING: replacing a key
+  with another listed key faster than the poll interval (1 s) is not
+  detected.
+- VID:PID spoofing requires custom hardware or root and is not mitigated: a
+  silent query to the key is impossible, alwaysUv requires a fingerprint.
+
+### 5.2. Per OS
+
+| OS | Events | Poll every 1 s | Service |
+|---|---|---|---|
+| Linux | netlink `NETLINK_KOBJECT_UEVENT`, kernel group (no root to receive), `ACTION=remove`, `PRODUCT` from the USB ID list; only kernel messages count, lost events (`ENOBUFS`) — FAILED | `/sys/bus/usb/devices/*/idVendor`, `idProduct` | systemd user service, `Restart=always`, `WatchdogSec=10`, `TimeoutStopSec=120`, `ExecStopPost=keyer close all` |
+| macOS | IOKit notifications require cgo — not in v0 | `ioreg -r -c IOUSBHostDevice -l`, parse `idVendor`, `idProduct`, compare the key count between polls | launchd agent, `KeepAlive`, `RunAtLoad`, `ExitTimeOut` 120 s |
+| Windows | `CM_Register_Notification` for the HID and USB device interfaces, callback through `windows.NewCallback` | `CM_Get_Device_Interface_List` for the same classes | scheduled task at logon, restart on failure |
+
+A udev rule on `remove` that starts a system close service is a second layer
+on Linux, installed by root optionally.
+
+### 5.3. FAILED counts as LOCKED
+
+- A netlink socket, poll or parse error closes all vaults.
+- In-process watchdog: the main loop reports every second; no report for 5 s
+  closes the vaults and exits with code 1.
+- Linux: `WATCHDOG=1` is sent to `NOTIFY_SOCKET` after every completed poll,
+  both when the key is removed and when the poll fails: the heartbeat reports
+  a live loop, not the key. Otherwise the service would restart in a loop,
+  and every restart would lock the screen and clear ssh-agent again. systemd
+  kills a hung process and runs `ExecStopPost`.
+- Linux, service: namespace isolation (`ProtectHome`, `PrivateTmp` and
+  similar) and `NoNewPrivileges` are not set: the former hides FUSE mounts and
+  client processes from the service, the latter breaks the setuid
+  `fusermount3`.
+- Watcher startup closes all open vaults: the state before startup is
+  unknown, and opening requires a touch.
+- While a close runs, the main loop is blocked; `WATCHDOG=1` heartbeats are
+  sent by a separate goroutine for no longer than the close timeout (120 s)
+  plus 5 s. A close that hangs longer is terminated by systemd, and
+  `ExecStopPost` closes again.
+- Close not confirmed (vault FAILED, places not read) — the watcher reports
+  it in `keyer status` and, while no key is inserted, repeats the whole
+  sequence: after 5 s, then with doubling intervals, at least once every
+  60 s. A confirmed close with an error in another step (screen, SSH) is not
+  repeated.
+- `keyer open` refuses if the watcher is not responding or no key is
+  inserted. If the vault opened but watcher registration failed, it is closed
+  immediately.
+- Registration passes the place root and `vault_id`. The watcher compares the
+  root with its own layout (after resolving links), the header `vault_id`
+  and the OPEN state. Otherwise it refuses: the service and the session have
+  different `XDG_DATA_HOME` or similar variables, and the watcher would not
+  close this vault on key removal.
+
+## 6. Close
+
+### 6.1. Order
+
+| Step | Linux | macOS | Windows |
+|---|---|---|---|
+| 1. Clients from the settings | processes of the current uid by `/proc/<pid>/exe`; signal through pidfd; SIGTERM, SIGKILL after 3 s | sysctl `kern.proc.uid` and `kern.procargs2`; SIGTERM, SIGKILL after 3 s | `CreateToolhelp32Snapshot`, `QueryFullProcessImageName`; `WM_CLOSE` to the process windows, `TerminateProcess` after 3 s |
+| 2. Services (local servers that keep files in the vault) | stop command from the settings (argument array, no shell), then as step 1 | same | same |
+| 3. Vault holders | `/proc/*/fd`, `/proc/*/cwd` of the current uid inside the mount point | `lsof -t +f -- <mount point>` | Restart Manager, `RmGetList` |
+| 4. Vault | `fusermount3 -u`; if busy, step 3 and retry; then `-uz` | `hdiutil detach`; then `-force` | `cppcryptfsctl -u`; then `-f` |
+| 5. SSH | `ssh -O exit -S <socket> x` for every socket in the `ControlPath` directory; `ssh-add -D` | same | OpenSSH for Windows has no `ControlMaster`; `ssh-add -D` |
+| 6. Screen | `loginctl lock-session <session>` for the graphical session of the uid, wait for `LockedHint=yes`; fallback — D-Bus `org.freedesktop.ScreenSaver.Lock` | `pmset displaysleepnow`, then `sysadminctl -screenLock status`: password after sleep disabled or delayed is a step error | `LockWorkStation` from the user session |
+
+### 6.2. Rules
+
+- Processes of other uids are not touched. Matching is by the full program
+  path, not by name.
+- A failed step is journaled with result `error`; the following steps run.
+  The screen lock always runs.
+- A vault that did not confirm close is in state FAILED; the watcher repeats
+  the close (§5.3), `keyer run` refuses.
+- Timeouts: clients and services share a 15 s timeout (estimate), 5 s per
+  step. The vault gets its own 10 s for graceful close and holders, then 5 s
+  each for forced close and verification, even if the shared timeout or the
+  caller's deadline has expired. SSH and screen get 5 s each, also outside
+  the shared timeout. Upper bound of the sequence (`closer.MaxDuration`):
+  45 s for one vault, 65 s for two.
+- A closed vault also goes through the backend close: the empty mount point
+  gets mode 0500 if an interrupted open left 0700. `keyer status` and
+  `keyer check` print a WARNING when a closed mount point has another mode.
+  SIGHUP, like SIGINT and SIGTERM, cancels the command with cleanup.
+- Paths of `ssh`, `ssh-add`, `loginctl`, `fusermount3`, `hdiutil` are
+  absolute, from platform defaults; tests substitute their own.
+- The GNOME keyring (Secret Service) stays unlocked; locking it is a separate
+  step after verification.
+
+## 7. Journal
+
+- Path: Linux `$XDG_STATE_HOME/keyer/journal.log`; macOS
+  `~/Library/Logs/keyer/journal.log`; Windows `%LOCALAPPDATA%\keyer\journal.log`.
+  Outside the vault, mode 0600, opened for appending.
+- The record of a key query is written and flushed with `fsync` before
+  `fido2-assert` or `webauthn.dll` is called. If the write fails, the vault is
+  not opened.
+- Fields: time with time zone, event (`open-request`, `open-ok`, `open-fail`,
+  `close-start`, `close-step`, `close-done`, `key-removed`, `watch-start`,
+  `watchdog`), place, slot label, first 8 characters of SHA-256 of the
+  credential ID, pid, result, `prev` — SHA-256 of the previous line.
+- The journal contains no secrets, salts, hmac-secret output or paths inside
+  the vault. It contains no settings data either: a service is `service-N`, a
+  stop error is an exit code without stderr, `ControlPath` directories are
+  indices.
+- WARNING: the journal is stored unencrypted and reveals the work schedule —
+  the time of every open, close and key removal, place names and slot labels.
+- The hash chain reveals retroactive edits but does not prevent them.
+
+## 8. In-process secret protection
+
+- A secret is a `secret.Buffer`: memory is locked (`mlock` on Linux and macOS,
+  `VirtualLock` on Windows) and zeroed after use. Secrets are never converted
+  to `string`.
+- `Harden` verifies locking with a probe on all three OSes: Linux and macOS —
+  `secret.MaxLocked` (128 KiB: `fido2-assert` input 4 KiB, output 64 KiB,
+  phrase input, keys and hashes), Windows — 32 bytes (`webauthn.dll` buffers
+  are small). A failure refuses work with secrets. After the probe, locking
+  is mandatory: large buffers (`secret.NewLocked`) return an error when
+  `mlock` fails instead of working unprotected. `keyer check` shows
+  RLIMIT_MEMLOCK.
+- `mlockall` is not used: `MCL_CURRENT` compares the whole virtual size of the
+  process with RLIMIT_MEMLOCK (Go reserves hundreds of MB), and with the usual
+  8 MiB limit it would always fail.
+- Copies made by the standard library are handled as follows:
+  - HMAC-SHA256 and HKDF are own implementations (`keyslot/sha256.go`,
+    `hkdf.go`): the data block, message schedule, chaining value, ipad and
+    opad live in a `secret.Buffer`. `crypto/hmac` would keep ipad and opad
+    (reversible to the key), `crypto/sha256` an input shorter than a block
+    (hmac-secret output, `M`, PRK).
+  - AES-256-GCM with the KEK: `crypto/aes` keeps the key schedule on the heap
+    (the first 8 words of the AES-256 schedule are the KEK itself),
+    `crypto/cipher` keeps the table derived from H = E(KEK, 0). After every
+    wrap and unwrap these objects are zeroed by walking them with `reflect`.
+    If fewer than 240 bytes of the schedule were zeroed, or AES fails the
+    FIPS-197 vector afterwards, this is an error and the slot is not opened.
+    Verified on Go 1.22 layouts (amd64 with AES-NI, without AES-NI, 386) and
+    Go 1.24.
+  - Phrase input from the terminal is read byte by byte into a locked buffer
+    of fixed capacity; `noEcho` disables echo (termios, Windows console mode).
+    On Windows the console is read with `ReadFile` directly, bypassing the
+    UTF-16 `ReadConsole` buffers of package `os`.
+    `term.ReadPassword` is not used: it collects input in a growing slice,
+    and arrays abandoned during growth keep the start of the phrase.
+- WARNING, residual: SHA-256 and AES round variables in registers and on the
+  goroutine stack (the stack is not locked; values are overwritten, but
+  zeroing is not guaranteed); copies inside `gocryptfs`, `hdiutil`,
+  `cppcryptfs` and the libfido2 tools, which is their own memory; the phrase
+  line before Enter is held by the OS terminal driver.
+- Linux: `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE=0` — no core dumps and
+  no `ptrace` by processes of the same uid. macOS: `RLIMIT_CORE=0`,
+  `PT_DENY_ATTACH`. Windows: excluded from error reports with memory dumps
+  (`WerAddExcludedApplication`).
+- Secrets never go to arguments, environment variables, the clipboard or
+  files: only to stdin and stdout pipes of child processes.
+- Watcher socket: Linux and macOS — `$XDG_RUNTIME_DIR` or a 0700 directory,
+  peer uid check (`SO_PEERCRED`, `LOCAL_PEERCRED`); Windows — AF_UNIX in
+  `%LOCALAPPDATA%\keyer\.run` with checks of the directory owner and DACL and
+  of the peer user (`SIO_AF_UNIX_GETPEERPID`).
+- Windows: the process DACL leaves the user only query, wait, terminate and
+  read-DACL rights — no memory read or write.
+- libfido2 tool output is read from its pipe directly into a locked buffer,
+  without the intermediate `io.Copy` buffer, which is not zeroed.
+- Memory locking is reference-counted per page on all three OSes: unlocking
+  one buffer does not unlock a neighboring buffer on the same page. The socket
+  carries only commands and state, no secrets.
+
+## 9. Packages and files
+
+The core compiles on all OSes without build tags. Platform files implement
+the core interfaces and are selected by file name suffix.
+
+| Package | Core | Linux | macOS | Windows |
+|---|---|---|---|---|
+| `cmd/keyer` | `main.go` — command parsing | — | — | — |
+| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
+| `internal/platform` | `platform.go` — interface set, `Auditor` | `platform_linux.go`, `audit_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
+| `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
+| `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
+| `internal/vault` | `vault.go` (`Vault`, `State`, `.keyer-id` check), `vaulttest/fake.go` | `gocryptfs_linux.go`, `mount_linux.go` | `sparsebundle_darwin.go`, `mount_darwin.go` | `cppcryptfs_windows.go`, `mount_windows.go` |
+| `internal/watch` | `watch.go` (loop, watchdog, `Presence`) | `presence_linux.go`, `notify_linux.go` | `presence_darwin.go` | `presence_windows.go` |
+| `internal/closer` | `close.go` (order, timeouts), `ssh.go`, interfaces `Procs`, `Locker` | `procs_linux.go`, `lock_linux.go` | `procs_darwin.go`, `lock_darwin.go` | `procs_windows.go`, `lock_windows.go`, `rm_windows.go` |
+| `internal/journal` | `journal.go` | — | — | — |
+| `internal/config` | `settings.go`, `paths.go` (interface) | `paths_linux.go` | `paths_darwin.go` | `paths_windows.go` |
+| `internal/ipc` | `ipc.go` (protocol) | `peer_linux.go` | `peer_darwin.go` | `peer_windows.go` |
+| `internal/secret` | `secret.go` (`Buffer`, `Wipe`) | `mlock_linux.go`, `harden_linux.go` | `mlock_darwin.go`, `harden_darwin.go` | `mlock_windows.go`, `harden_windows.go` |
+| `contrib` | — | `keyer-watch.service`, `70-keyer.rules` | `keyer.watch.plist` | `keyer-watch.xml` |
+
+## 10. Tests
+
+| What | How | Where |
+|---|---|---|
+| Core on three OSes | `go vet ./...` and `go build ./...` with `GOOS=linux`, `darwin`, `windows` | development machine |
+| Unit tests | `go test -race ./...` | development machine |
+| Cryptography | RFC 5869 vectors; wrap and unwrap; wrong key, modified header, foreign `vault_id` are refused | development machine |
+| Header and phrase parsing | `go test -fuzz` | development machine |
+| libfido2 tool backend | fake `fido2-assert` in `t.TempDir()` | development machine |
+| Device list | default list for an empty `keys.json`; custom list with another vendor in the watcher, the key backends and `keyer check`; invalid entries refused | development machine |
+| FAILED counts as LOCKED | fake `Presence` that fails and hangs: close is called; a failed journal write means no open | development machine |
+| Close | `sleep` processes from a temp directory; fake `ssh`, `ssh-add`, `loginctl`, `fusermount3` log their calls to a file | development machine |
+| gocryptfs | test with the `integration` tag, skipped without `gocryptfs` | after installing the package |
+| Vulnerabilities | `govulncheck ./...` | development machine |
+| Key, macOS, Windows | §11, `docs/manual-checks.md` | manual |
+
+WARNING: tests never access real keys, client profiles, service sockets, the
+SSH agent or the screen session. Test constructors refuse paths outside
+`t.TempDir()`.
+
+## 11. Open items: on-device checks
+
+1. Windows: `webauthn.dll` returns hmac-secret in PRF form for a non-resident
+   credential created on Linux, with RP ID `keyer:`, from an ordinary
+   program. The minimum API version comes from `WebAuthNGetApiVersionNumber`.
+2. Windows, vault: cppcryptfs verifies the signature of the control pipe peer
+   if it is signed itself; an unsigned Keyer may be refused. Fallback —
+   VeraCrypt with a keyfile from a named pipe. If neither works, the vault
+   cannot be opened on Windows.
+3. macOS: `pmset displaysleepnow` locks the screen only with the "Require
+   password immediately" setting; `hdiutil -stdinpass` does not store the
+   password in the keychain.
+4. PIN as a fallback with blocked fingerprints: during key verification,
+   `fido2-assert` with a PIN returned `FIDO_ERR_PIN_INVALID` for a correct
+   PIN.
+5. Locking the screen as the last step leaves it unlocked while clients are
+   closed (up to 15 s, estimate). Locking it first closes this window and does
+   not interfere with the other steps.
+6. A client that starts a service on demand does not start it while the vault
+   is closed — to be checked on a copy, not on the real socket.
+
+## 12. Security
+
+### 12.1. Threat model
+
+| Adversary | Has | Expected outcome |
+|---|---|---|
+| Took a powered-off machine or disk | disk, no key and no phrase | no vault plaintext; `M` cannot be unwrapped from `keyer.json` |
+| Came to the machine after key removal | session, screen, no key | screen locked, vaults unmounted, `ControlPath` sockets closed, SSH agent empty |
+| Process of the same user started after open | user privileges | no core dump or `ptrace` of Keyer (Linux, macOS), no process memory access (Windows DACL); the watcher socket checks the uid |
+| Holds the key, without fingerprint or PIN | key | hmac-secret is not returned without touch and user verification (alwaysUv) |
+
+Out of scope: root and malware installed before the vault was opened (can
+replace the watcher or read memory); server-side sessions and anything copied
+from the vault earlier; VID:PID spoofing with custom hardware; cold boot with
+RAM extraction.
+
+### 12.2. Mitigated
+
+- Key removed — everything is closed: on an event (Linux, Windows) or by
+  polling every 1 s; on macOS also when the key count decreases (§5.1).
+- FAILED counts as LOCKED: poll, event and journal errors, watchdog,
+  unconfirmed close with retries (§5.3), memory locking failure, AES schedule
+  zeroing failure, unparsed `sysadminctl` response (a failed screen step, not
+  success).
+- The vault is closed within its own timeout, however long clients and
+  services take (§6.2); systemd does not kill the watcher in the middle of a
+  close (§5.3).
+- The watcher registers only a vault it can see itself (§5.3).
+- In-process secrets: locked, zeroed, never passed through standard library
+  buffers that are not zeroed (§8).
+- Empty mount point at mode 0500, also after an interrupted open (§6.2).
+- The journal outside the vault does not reveal settings (§7).
+
+### 12.3. Residual risks
+
+`keyer check` verifies the environment and reports an error when a threat
+model assumption does not hold.
+
+- Unencrypted swap. Locked Keyer buffers are not swapped out, but pages of
+  vault clients (Telegram, browser) with plaintext are, and the swap slot on
+  disk is not wiped after the process exits. A lost disk is then not useless.
+  `keyer check`: Linux — `/proc/swaps` and the sysfs block device chain down
+  to `dm-crypt` (`CRYPT-` in `dm/uuid`), zram counts as RAM; macOS —
+  `vm.swapusage`; Windows — not checked. Mitigation: swap on `dm-crypt` (on
+  Linux — a random key at boot or LUKS), zram, or no swap.
+- Hibernation writes an image of all memory, including locked memory, to
+  swap. `keyer check` (Linux): hibernation available per `/sys/power/state`
+  and `/sys/power/disk` with unencrypted swap is an error.
+- Unencrypted disk. `keyer.json`, `keys.json`, the journal and the ciphertext
+  with visible sizes and times are stored unencrypted (§4.3). Client caches
+  and temporary files outside the vault (if links do not cover all profile
+  directories) are unprotected. Mitigation: full-disk encryption (LUKS,
+  FileVault, BitLocker) as a second layer.
+- Unlocked window between key removal and screen lock: up to 15 s for clients
+  and services plus unmount, if the screen is locked last (`lock_first` in
+  the settings closes this window).
+- macOS: replacing a key with another listed key faster than the poll is not
+  detected (§5.1); the password after display sleep must be required
+  immediately — `keyer check` checks `sysadminctl -screenLock status`.
+- Copies in registers and on the stack, in the memory of vault backends and
+  libfido2 tools (§8).
+- Linux: the GNOME keyring stays unlocked (§6.2).

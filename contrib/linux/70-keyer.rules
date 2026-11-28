@@ -1,0 +1,19 @@
+# udev rule: optional second layer of Keyer close on Linux, installed by root.
+# Removal of a listed key (default list: Yubico 1050:0120, 0402, 0403, 0406,
+# 0407) restarts the keyer-watch user service: stop runs ExecStopPost
+# (keyer close all), and the new start closes all vaults because the state
+# before start is unknown. The first layer is the watcher itself (netlink and
+# sysfs poll).
+#
+# Install (root):
+#   install -m 0644 70-keyer.rules /etc/udev/rules.d/
+#   udevadm control --reload
+#
+# WARNING: USER below is an example; replace it with the name of the user
+# running the keyer-watch service. --no-block does not delay udev event
+# processing. Requires systemd 248 or later (--machine=USER@.host).
+#
+# The USB ID list matches the device list in keys.json ("devices"); with a
+# different list, edit the rule the same way.
+
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="1050/120/*|1050/402/*|1050/403/*|1050/406/*|1050/407/*", RUN+="/usr/bin/systemctl --no-block --user --machine=USER@.host restart keyer-watch.service"

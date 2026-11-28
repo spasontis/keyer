@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "devices": [
+    {"vendor": "1050", "product": "0407", "name": "YubiKey 5 (OTP+FIDO+CCID)"},
+    {"vendor": "1050", "product": "0402", "name": "YubiKey FIDO"},
+    {"vendor": "20a0", "product": "42b1", "name": "example: another FIDO2 key"}
+  ],
+  "keys": [
+    {"label": "key-1", "rp_id": "keyer:", "cred_id": "ZXhhbXBsZS1jcmVkZW50aWFsLWlk"}
+  ]
+}

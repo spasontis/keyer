@@ -1,0 +1,44 @@
+# systemd user service: Keyer key removal watcher.
+#
+# Install without root:
+#   install -m 0644 keyer-watch.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now keyer-watch.service
+#
+# WARNING: the program path below is an example; replace it with the path of
+# the installed keyer in ExecStart and ExecStopPost.
+#
+# WARNING: namespace isolation (PrivateTmp, ProtectHome, PrivateUsers,
+# ProtectSystem and similar) is not set: the watcher must see the same mounts
+# as the user session, otherwise a vault reads as closed. NoNewPrivileges is
+# not set: close runs fusermount3, which has the setuid bit.
+
+[Unit]
+Description=Keyer: key removal watcher
+Documentation=https://github.com/spasontis/keyer
+# Restarts do not stop after a series of failures.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=%h/.local/bin/keyer watch
+# Stop, crash and watchdog timeout close everything.
+ExecStopPost=%h/.local/bin/keyer close all
+Restart=always
+RestartSec=1
+# Timeouts are tied to the watcher (internal/watch, internal/closer):
+#   poll and WATCHDOG=1 heartbeat every 1 s; while a close runs, heartbeats
+#   come from a separate goroutine for no longer than CloseTimeout (120 s)
+#   plus 5 s, so WatchdogSec does not kill the service mid close sequence;
+#   the close sequence takes no longer than closer.MaxDuration: 45 s for one
+#   vault, 65 s for two, 85 s for three;
+#   TimeoutStopSec covers both the close on stop and ExecStopPost.
+WatchdogSec=10
+TimeoutStartSec=30
+TimeoutStopSec=120
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

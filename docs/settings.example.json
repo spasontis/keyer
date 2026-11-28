@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "clients": [
+    {
+      "name": "telegram",
+      "exec": ["/opt/example/Telegram/Telegram", "-many"],
+      "links": [
+        {"path": "/home/example/.local/share/TelegramDesktop/tdata", "target": "telegram/tdata"}
+      ]
+    },
+    {
+      "name": "chrome",
+      "exec": ["/usr/bin/example-chrome", "--user-data-dir=/home/example/.config/example-chrome"],
+      "match": ["/opt/example/chrome/chrome", "/opt/example/chrome/chrome_crashpad_handler"],
+      "links": [
+        {"path": "/home/example/.config/example-chrome", "target": "chrome/profile"}
+      ]
+    }
+  ],
+  "services": [
+    {
+      "name": "example-serve",
+      "stop": ["/usr/bin/systemctl", "--user", "stop", "example-serve.service"],
+      "match": ["/home/example/.local/bin/example-serve"]
+    }
+  ],
+  "ssh": {"control_dir": "/home/example/.ssh/cm"},
+  "lock_first": false
+}
