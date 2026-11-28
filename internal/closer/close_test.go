@@ -18,6 +18,16 @@ import (
 	"github.com/spasontis/keyer/internal/vault/vaulttest"
 )
 
+// fakeDir is an absolute directory on every OS for fake tool paths.
+var fakeDir = func() string {
+	if runtime.GOOS == "windows" {
+		return `C:\fake`
+	}
+	return "/fake"
+}()
+
+func fk(name string) string { return filepath.Join(fakeDir, name) }
+
 // trace — shared call order of all fakes.
 type trace struct {
 	mu  sync.Mutex
@@ -149,7 +159,7 @@ func newCloser(tr *trace, procs *fakeProcs) (*Closer, *journal.Memory) {
 	j := &journal.Memory{}
 	return &Closer{
 		Procs: procs, Locker: &fakeLocker{tr: tr}, Runner: &fakeRunner{tr: tr},
-		Tools: Tools{SSH: "/fake/ssh", SSHAdd: "/fake/ssh-add"}, Journal: j,
+		Tools: Tools{SSH: fk("ssh"), SSHAdd: fk("ssh-add")}, Journal: j,
 		Grace: 50 * time.Millisecond, Poll: 5 * time.Millisecond,
 	}, j
 }
@@ -175,7 +185,7 @@ func TestCloseOrder(t *testing.T) {
 	v := openFake(t, tr, "sessions")
 	rep := c.Close(context.Background(), Plan{
 		Clients:        []string{"/opt/tg/Telegram"},
-		Services:       []Service{{Name: "serve", Stop: []string{"/fake/systemctl", "stop"}, Match: []string{"/opt/srv/serve"}}},
+		Services:       []Service{{Name: "serve", Stop: []string{fk("systemctl"), "stop"}, Match: []string{"/opt/srv/serve"}}},
 		Vaults:         []vault.Vault{v},
 		SSHControlDirs: []string{t.TempDir()},
 		AgentClear:     true, LockScreen: true,
@@ -183,7 +193,7 @@ func TestCloseOrder(t *testing.T) {
 	if err := rep.Err(); err != nil {
 		t.Fatal(err)
 	}
-	order := []string{"term 1", "run /fake/systemctl stop", "term 2", "vault sessions force=false", "run /fake/ssh-add -D", "lock"}
+	order := []string{"term 1", "run " + fk("systemctl") + " stop", "term 2", "vault sessions force=false", "run " + fk("ssh-add") + " -D", "lock"}
 	last := -1
 	for _, s := range order {
 		i := tr.index(s)
@@ -237,7 +247,7 @@ func TestCloseContinuesAfterErrors(t *testing.T) {
 	v := openFake(t, tr, "a")
 	rep := c.Close(context.Background(), Plan{
 		Clients:    []string{"/c"},
-		Services:   []Service{{Name: "secret-svc", Stop: []string{"/fake/systemctl"}}},
+		Services:   []Service{{Name: "secret-svc", Stop: []string{fk("systemctl")}}},
 		Vaults:     []vault.Vault{v},
 		AgentClear: true, LockScreen: true,
 	})
@@ -371,7 +381,7 @@ func TestSSHSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range []string{"a", "b"} {
-		if tr.index("run /fake/ssh -O exit -S "+filepath.Join(dir, n)+" x") < 0 {
+		if tr.index("run "+fk("ssh")+" -O exit -S "+filepath.Join(dir, n)+" x") < 0 {
 			t.Fatalf("socket %s not closed:\n%s", n, tr)
 		}
 	}
@@ -437,7 +447,7 @@ func TestVaultClosedAfterTotalExhausted(t *testing.T) {
 	if tr.index("vault a force=true") < 0 {
 		t.Fatalf("no forced close:\n%s", tr)
 	}
-	if tr.index("run /fake/ssh-add -D") < 0 {
+	if tr.index("run "+fk("ssh-add")+" -D") < 0 {
 		t.Fatalf("ssh-add -D not run after the deadline expired:\n%s", tr)
 	}
 }

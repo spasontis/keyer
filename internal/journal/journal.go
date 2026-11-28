@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"path/filepath"
 	"sync"
 	"time"
@@ -136,8 +137,19 @@ func (j *Journal) lock() (func(), error) {
 			f.Close()
 			return func() { os.Remove(lp) }, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
+		// On Windows a lock file in delete-pending state (removed by another
+		// writer, handle not yet closed) fails create with ERROR_ACCESS_DENIED:
+		// treated as busy until the deadline.
+		pending := runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission)
+		if !errors.Is(err, os.ErrExist) && !pending {
 			return nil, err
+		}
+		if pending {
+			if time.Now().After(deadline) {
+				return nil, err
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
 		if fi, serr := os.Stat(lp); serr == nil && time.Since(fi.ModTime()) > lockStale {
 			os.Remove(lp)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,16 @@ import (
 	"github.com/spasontis/keyer/internal/vault/vaulttest"
 	"github.com/spasontis/keyer/internal/watch"
 )
+
+// fakeDir is an absolute directory on every OS for fake tool paths.
+var fakeDir = func() string {
+	if runtime.GOOS == "windows" {
+		return `C:\fake`
+	}
+	return "/fake"
+}()
+
+func fk(name string) string { return filepath.Join(fakeDir, name) }
 
 // fakeAuth provides fake keys: hmac-secret output = HMAC(device key,
 // cred_id || salt). A credential answers only on its own device.
@@ -193,7 +204,7 @@ func (p *fakePlatform) Locker() (closer.Locker, error) {
 }
 func (p *fakePlatform) Runner() closer.Runner { return recRunner{p.r} }
 func (p *fakePlatform) Tools() closer.Tools {
-	return closer.Tools{SSH: "/fake/ssh", SSHAdd: "/fake/ssh-add"}
+	return closer.Tools{SSH: fk("ssh"), SSHAdd: fk("ssh-add")}
 }
 func (p *fakePlatform) IPC() (ipc.Guard, error) {
 	// Tests only: the peer is not checked.
@@ -327,7 +338,7 @@ func TestFullFlow(t *testing.T) {
 		t.Fatalf("registration %v", got)
 	}
 	mnt := e.fake("sessions").MountPoint()
-	settings := fmt.Sprintf(`{"format":1,"clients":[{"name":"c","exec":["/fake/c"]}],"ssh":{"control_dir":%q}}`, filepath.Join(mnt, "..", "cm"))
+	settings := fmt.Sprintf(`{"format":1,"clients":[{"name":"c","exec":[%q]}],"ssh":{"control_dir":%q}}`, fk("c"), filepath.Join(mnt, "..", "cm"))
 	e.must(os.WriteFile(vault.SettingsPath(mnt), []byte(settings), 0o600))
 
 	// Second key: both inserted, key-1 unwraps M, the new slot is key-2.
@@ -338,7 +349,7 @@ func TestFullFlow(t *testing.T) {
 	if e.state("sessions") != vault.StateClosed {
 		t.Fatal("place close did not close")
 	}
-	if e.p.r.count("lock") != 0 || e.p.r.count("run /fake/ssh-add") != 0 {
+	if e.p.r.count("lock") != 0 || e.p.r.count("run "+fk("ssh-add")) != 0 {
 		t.Fatal("place close locked the screen or cleared the agent")
 	}
 
@@ -353,7 +364,7 @@ func TestFullFlow(t *testing.T) {
 	e.p.pres.set(false)
 	eventually(t, "close on removal", func() bool { return e.state("sessions") == vault.StateClosed })
 	eventually(t, "screen locked", func() bool { return e.p.r.count("lock") == 1 })
-	if e.p.r.count("run /fake/ssh-add -D") != 1 {
+	if e.p.r.count("run "+fk("ssh-add")+" -D") != 1 {
 		t.Fatal("SSH agent not cleared")
 	}
 	if err := e.a.Open(ctx, "sessions", OpenOptions{}); !errors.Is(err, ErrNotArmed) {

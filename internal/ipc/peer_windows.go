@@ -31,6 +31,37 @@ func userSID() (*windows.SID, error) {
 	return tu.User.Sid.Copy()
 }
 
+// defaultOwnerSID returns the token default owner (TOKEN_OWNER). In an
+// elevated token it is BUILTIN\Administrators, so new objects are owned by
+// that group instead of the user.
+func defaultOwnerSID() (*windows.SID, error) {
+	t := windows.GetCurrentProcessToken()
+	var n uint32
+	err := windows.GetTokenInformation(t, windows.TokenOwner, nil, 0, &n)
+	if err != nil && !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, err
+	}
+	buf := make([]byte, n)
+	if err := windows.GetTokenInformation(t, windows.TokenOwner, &buf[0], n, &n); err != nil {
+		return nil, err
+	}
+	owner := (*struct{ Owner *windows.SID })(unsafe.Pointer(&buf[0])).Owner
+	return owner.Copy()
+}
+
+// ownerAllowed reports whether a directory owner is the user or the token
+// default owner. Administrators are outside the threat model (acl_win.go).
+func ownerAllowed(owner, user *windows.SID) bool {
+	if owner == nil {
+		return false
+	}
+	if owner.Equals(user) {
+		return true
+	}
+	def, err := defaultOwnerSID()
+	return err == nil && owner.Equals(def)
+}
+
 // CheckDir — directory, owner and DACL.
 func (PeerGuard) CheckDir(dir string) error {
 	fi, err := os.Lstat(dir)
@@ -64,8 +95,8 @@ func (PeerGuard) CheckDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	if owner == nil || !owner.Equals(user) {
-		return fmt.Errorf("directory %s owner is %v, expected %s", dir, owner, user)
+	if !ownerAllowed(owner, user) {
+		return fmt.Errorf("directory %s owner is %v, expected %s or the token default owner", dir, owner, user)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
