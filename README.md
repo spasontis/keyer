@@ -57,6 +57,9 @@ interval is not detected.
 
 ## Build
 
+Go 1.22 or newer; macOS binaries need Go 1.23 or newer (Go 1.22 omits
+LC_UUID, and current macOS refuses to load such binaries).
+
     go build ./cmd/keyer
     GOOS=darwin GOARCH=arm64 go build ./cmd/keyer
     GOOS=windows GOARCH=amd64 go build ./cmd/keyer

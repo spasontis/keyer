@@ -3,7 +3,7 @@ package closer
 import (
 	"context"
 	"errors"
-	"io"
+	"github.com/spasontis/keyer/internal/testutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,31 +12,13 @@ import (
 	"time"
 )
 
-// Test processes are a copy of sleep in a temp directory: the program path
+// Test processes are a sleeper binary copied to a temp directory: the program path
 // is unique, so foreign processes cannot match.
 
 func sleepCopy(t *testing.T, dir, name string) string {
 	t.Helper()
-	src, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep")
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer in.Close()
 	p := filepath.Join(dir, name)
-	out, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o700)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		t.Fatal(err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.Sleeper(t, p)
 	if !strings.HasPrefix(p, os.TempDir()+"/") {
 		t.Fatalf("test program outside the temp directory: %s", p)
 	}

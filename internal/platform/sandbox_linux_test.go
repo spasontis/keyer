@@ -250,7 +250,7 @@ func startProc(t *testing.T, dir string, argv []string, ignoreTerm bool) *exec.C
 	t.Helper()
 	var cmd *exec.Cmd
 	if ignoreTerm {
-		cmd = exec.Command("/bin/sh", "-c", `trap '' TERM; exec "$0" "$@"`, argv[0], argv[1])
+		cmd = exec.Command("/bin/sh", "-c", `trap '' TERM; KEYER_SLEEPER_IGNORE_TERM=1 exec "$0" "$@"`, argv[0], argv[1])
 	} else {
 		cmd = exec.Command(argv[0], argv[1:]...)
 	}

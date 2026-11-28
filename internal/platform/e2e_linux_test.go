@@ -9,9 +9,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/spasontis/keyer/internal/testutil"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -160,17 +160,7 @@ func writeScript(t *testing.T, d, name, body string) string {
 
 func copySleep(t *testing.T, dst string) {
 	t.Helper()
-	src, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep")
-	}
-	b, err := os.ReadFile(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dst, b, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.Sleeper(t, dst)
 }
 
 func eventually(t *testing.T, what string, cond func() bool) {

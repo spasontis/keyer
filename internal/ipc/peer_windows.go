@@ -140,7 +140,9 @@ func (PeerGuard) CheckPeer(c net.Conn) error {
 		var n uint32
 		ierr = windows.WSAIoctl(windows.Handle(fd), sioAFUnixGetPeerPID, nil, 0,
 			(*byte)(unsafe.Pointer(&pid)), uint32(unsafe.Sizeof(pid)), &n, nil, 0)
-		if ierr == nil && n != uint32(unsafe.Sizeof(pid)) {
+		// Some Windows builds fill the pid but report 0 bytes returned. A
+		// nonzero pid is accepted; the pid is then checked by its token.
+		if ierr == nil && n != uint32(unsafe.Sizeof(pid)) && !(n == 0 && pid != 0) {
 			ierr = fmt.Errorf("response of %d bytes", n)
 		}
 	}); err != nil {
