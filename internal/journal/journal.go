@@ -14,8 +14,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
