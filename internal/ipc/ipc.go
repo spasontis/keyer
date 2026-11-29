@@ -47,6 +47,13 @@ type Request struct {
 	Root string `json:"root,omitempty"`
 	// VaultID — header vault_id in hex (OpRegister).
 	VaultID string `json:"vault_id,omitempty"`
+	// MaxOpen and IdleClose — the place timers from its settings, minutes,
+	// 0 is off (OpRegister).
+	MaxOpen   int `json:"max_open,omitempty"`
+	IdleClose int `json:"idle_close,omitempty"`
+	// Fresh — the vault was mounted by this open, the open time restarts
+	// (OpRegister).
+	Fresh bool `json:"fresh,omitempty"`
 }
 
 // Response — a watcher response.

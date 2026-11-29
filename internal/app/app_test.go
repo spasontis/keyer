@@ -217,6 +217,8 @@ type env struct {
 	a   *App
 	p   *fakePlatform
 	out *bytes.Buffer
+	// tune changes the watcher before it runs.
+	tune func(*watch.Watcher)
 }
 
 func newEnv(t *testing.T) *env {
@@ -264,6 +266,9 @@ func (e *env) startWatcher() *watch.Watcher {
 		done <- e.a.watch(ctx, func(w *watch.Watcher) {
 			w.Interval, w.Watchdog, w.PollTimeout = 10*time.Millisecond, 2*time.Second, time.Second
 			w.RetryInterval, w.RetryMax = 20*time.Millisecond, 50*time.Millisecond
+			if e.tune != nil {
+				e.tune(w)
+			}
 			ready <- w
 		})
 	}()

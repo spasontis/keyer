@@ -55,6 +55,33 @@ type Pinger interface {
 // were not read: while no key is present, the watcher retries the close.
 type CloseFunc func(ctx context.Context, reason string) error
 
+// PlaceCloseFunc closes one place and every open place above its level,
+// for a max_open or idle_close timer. It returns the places of the plan;
+// an error wrapping ErrUnconfirmed keeps the registrations, and the next
+// timer check closes again.
+type PlaceCloseFunc func(ctx context.Context, place, reason string) ([]string, error)
+
+// Registration is an open place registered by keyer open, with the timers
+// from its settings.
+type Registration struct {
+	Place string
+	// MaxOpen closes the place after it has been open this long; 0 is off.
+	MaxOpen time.Duration
+	// IdleClose closes the place after this much user input idle time; 0 is off.
+	IdleClose time.Duration
+	// Fresh means the vault was mounted by this open: the open time
+	// restarts. Otherwise a registered place keeps its open time.
+	Fresh bool
+}
+
+// reg is a registered place.
+type reg struct {
+	Registration
+	opened time.Time
+	// idleWarned: the WARNING about missing idle time was printed and journaled.
+	idleWarned bool
+}
+
 // Watcher errors.
 var (
 	ErrNotImplemented = errors.New("not implemented on this OS")
@@ -84,8 +111,12 @@ type Watcher struct {
 	Pinger   Pinger   // may be nil
 	IDs      []config.USBID
 	Close    CloseFunc
-	Journal  journal.Writer
-	Log      io.Writer
+	// ClosePlace closes a place on a timer; nil means Close (everything).
+	ClosePlace PlaceCloseFunc
+	// Idle is the user input idle time; nil means unavailable.
+	Idle    IdleSource
+	Journal journal.Writer
+	Log     io.Writer
 
 	Interval    time.Duration // poll, 1 s
 	Watchdog    time.Duration // loop stall, 5 s
@@ -95,6 +126,9 @@ type Watcher struct {
 	// for two), so the bound exceeds its estimate for three vaults. For this
 	// time the internal watchdog is extended and WATCHDOG=1 heartbeats are sent.
 	CloseTimeout time.Duration
+	// TimerInterval is the max_open and idle_close check, 30 s: a timer
+	// fires at most this late.
+	TimerInterval time.Duration
 	// RetryInterval is the first retry of an unconfirmed close, 5 s;
 	// each next one doubles, capped at RetryMax (60 s).
 	RetryInterval time.Duration
@@ -104,7 +138,7 @@ type Watcher struct {
 	mu         sync.Mutex
 	healthy    bool
 	present    bool
-	registered map[string]bool
+	registered map[string]*reg
 	lastPoll   time.Time
 	count      int // key count of the previous poll (Counter)
 
@@ -133,6 +167,9 @@ func (w *Watcher) defaults() {
 	if w.CloseTimeout == 0 {
 		w.CloseTimeout = 120 * time.Second
 	}
+	if w.TimerInterval == 0 {
+		w.TimerInterval = 30 * time.Second
+	}
 	if w.RetryInterval == 0 {
 		w.RetryInterval = 5 * time.Second
 	}
@@ -150,7 +187,7 @@ func (w *Watcher) defaults() {
 	}
 	w.mu.Lock()
 	if w.registered == nil {
-		w.registered = map[string]bool{}
+		w.registered = map[string]*reg{}
 	}
 	w.mu.Unlock()
 }
@@ -174,18 +211,36 @@ func (w *Watcher) Status() Status {
 }
 
 // Register records an open place. It refuses when no key is present or the
-// poll is failing: keyer open then closes the vault.
-func (w *Watcher) Register(place string) error {
+// poll is failing: keyer open then closes the vault. The open time is the
+// watcher time of a fresh registration; a repeated registration of an
+// already open vault updates the timers and keeps the open time.
+func (w *Watcher) Register(r Registration) error {
+	if r.MaxOpen < 0 || r.IdleClose < 0 {
+		return errors.New("negative timer")
+	}
+	now := w.now()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.healthy || !w.present {
 		return ErrNotArmed
 	}
 	if w.registered == nil {
-		w.registered = map[string]bool{}
+		w.registered = map[string]*reg{}
 	}
-	w.registered[place] = true
+	old, ok := w.registered[r.Place]
+	if ok && !r.Fresh {
+		old.MaxOpen, old.IdleClose = r.MaxOpen, r.IdleClose
+		return nil
+	}
+	w.registered[r.Place] = &reg{Registration: r, opened: now}
 	return nil
+}
+
+func (w *Watcher) now() time.Time {
+	if w.Now == nil {
+		return time.Now()
+	}
+	return w.Now()
 }
 
 func (w *Watcher) beat() {
@@ -214,14 +269,10 @@ func (w *Watcher) stale() bool {
 func (w *Watcher) closeAll(reason string) {
 	w.closeMu.Lock()
 	defer w.closeMu.Unlock()
-	w.extend(w.CloseTimeout + w.Watchdog)
-	defer w.beat()
-	stopPings := w.pingWhileClosing()
-	defer stopPings()
-	ctx, cancel := context.WithTimeout(context.Background(), w.CloseTimeout)
-	defer cancel()
+	ctx, done := w.closing()
+	defer done()
 	w.mu.Lock()
-	w.registered = map[string]bool{}
+	w.registered = map[string]*reg{}
 	w.mu.Unlock()
 	var err error
 	if w.Close == nil {
@@ -245,6 +296,127 @@ func (w *Watcher) closeAll(reason string) {
 		return
 	}
 	w.pending, w.retryDelay = false, 0
+}
+
+// closing extends the loop deadline, sends service heartbeats and returns
+// the close context; done ends both. The caller holds closeMu.
+func (w *Watcher) closing() (context.Context, func()) {
+	w.extend(w.CloseTimeout + w.Watchdog)
+	stopPings := w.pingWhileClosing()
+	ctx, cancel := context.WithTimeout(context.Background(), w.CloseTimeout)
+	return ctx, func() { cancel(); stopPings(); w.beat() }
+}
+
+// closeTimed closes one place and the places above its level for a timer.
+// Without ClosePlace everything is closed. Registrations of the closed
+// places are dropped unless the close was not confirmed: then the next
+// check closes again.
+func (w *Watcher) closeTimed(place, kind string) {
+	reason := kind + " " + place
+	_ = w.Journal.Write(journal.Entry{Event: journal.CloseTimer, Place: place, Detail: kind})
+	if w.ClosePlace == nil {
+		w.closeAll(reason)
+		return
+	}
+	w.closeMu.Lock()
+	defer w.closeMu.Unlock()
+	start := w.now()
+	ctx, done := w.closing()
+	names, err := w.ClosePlace(ctx, place, reason)
+	done()
+	if err != nil {
+		w.logf("error: close (%s): %v", reason, err)
+		if errors.Is(err, ErrUnconfirmed) {
+			return
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, n := range append(names, place) {
+		// A fresh open during the close keeps its registration.
+		if r, ok := w.registered[n]; ok && !r.opened.After(start) {
+			delete(w.registered, n)
+		}
+	}
+}
+
+// Timer kinds, also the journal detail of close-timer.
+const (
+	TimerMaxOpen   = "max-open"
+	TimerIdleClose = "idle-close"
+)
+
+// checkTimers closes the places whose max_open or idle_close has passed.
+// Idle time is read once per check, only when some place has idle_close.
+// Without idle time idle_close does nothing; a WARNING is printed and
+// journaled once per registration, and max_open still works.
+func (w *Watcher) checkTimers(ctx context.Context) {
+	w.mu.Lock()
+	needIdle := false
+	for _, r := range w.registered {
+		needIdle = needIdle || r.IdleClose > 0
+	}
+	w.mu.Unlock()
+	var idle time.Duration
+	var idleErr error
+	if needIdle {
+		if w.Idle == nil {
+			idleErr = ErrNotImplemented
+		} else {
+			ictx, cancel := context.WithTimeout(ctx, w.PollTimeout)
+			idle, idleErr = w.Idle.Idle(ictx)
+			cancel()
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	now := w.now()
+	type due struct{ place, kind string }
+	var dues []due
+	var warn []string
+	w.mu.Lock()
+	names := make([]string, 0, len(w.registered))
+	for n := range w.registered {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		r := w.registered[n]
+		open := now.Sub(r.opened)
+		if r.MaxOpen > 0 && open >= r.MaxOpen {
+			dues = append(dues, due{n, TimerMaxOpen})
+			continue
+		}
+		if r.IdleClose == 0 {
+			continue
+		}
+		if idleErr != nil {
+			if !r.idleWarned {
+				r.idleWarned = true
+				warn = append(warn, n)
+			}
+			continue
+		}
+		// Input before the open does not count: the open itself is input.
+		if min(idle, open) >= r.IdleClose {
+			dues = append(dues, due{n, TimerIdleClose})
+		}
+	}
+	w.mu.Unlock()
+	for _, n := range warn {
+		w.logf("WARNING: %s: user idle time unavailable, idle_close is off: %v", n, idleErr)
+		_ = w.Journal.Write(journal.Entry{Event: journal.IdleMissing, Place: n, Result: journal.ResultError, Detail: idleErr.Error()})
+	}
+	for _, d := range dues {
+		// An earlier close in this check may have closed it by cascade.
+		w.mu.Lock()
+		_, still := w.registered[d.place]
+		w.mu.Unlock()
+		if still {
+			w.closeTimed(d.place, d.kind)
+		}
+	}
 }
 
 // pingWhileClosing sends WATCHDOG=1 every Interval while the close runs, but
@@ -353,6 +525,8 @@ func errText(err error) string {
 func (w *Watcher) loop(ctx context.Context, events <-chan Event, notifyErr <-chan error) error {
 	tick := time.NewTicker(w.Interval)
 	defer tick.Stop()
+	timers := time.NewTicker(w.TimerInterval)
+	defer timers.Stop()
 	w.poll(ctx)
 	for {
 		select {
@@ -380,6 +554,11 @@ func (w *Watcher) loop(ctx context.Context, events <-chan Event, notifyErr <-cha
 			return fmt.Errorf("device events: %w", err)
 		case <-tick.C:
 			w.poll(ctx)
+		case <-timers.C:
+			if w.hasRegistered() {
+				w.checkTimers(ctx)
+			}
+			w.beat()
 		}
 	}
 }

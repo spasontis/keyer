@@ -107,7 +107,7 @@ func TestRemovalCloses(t *testing.T) {
 	w, _ := newWatcher(p, c)
 	run(t, w)
 	eventually(t, "armed", func() bool { return w.Status().Armed() })
-	if err := w.Register("sessions"); err != nil {
+	if err := w.Register(Registration{Place: "sessions"}); err != nil {
 		t.Fatal(err)
 	}
 	p.set(false, nil)
@@ -115,7 +115,7 @@ func TestRemovalCloses(t *testing.T) {
 	if len(w.Status().Registered) != 0 {
 		t.Fatal("registrations not cleared")
 	}
-	if err := w.Register("sessions"); !errors.Is(err, ErrNotArmed) {
+	if err := w.Register(Registration{Place: "sessions"}); !errors.Is(err, ErrNotArmed) {
 		t.Fatalf("registration without key: %v", err)
 	}
 	// A repeated "no key" state without registrations does not close again every second.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/ipc"
 	"github.com/spasontis/keyer/internal/journal"
@@ -71,7 +72,7 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 		if err := vault.CheckID(p.v.MountPoint(), h.VaultID); err != nil {
 			return fail("", err)
 		}
-		if _, err := wc.Call(ctx, registerRequest(p, h)); err != nil {
+		if _, err := wc.Call(ctx, registerRequest(p, h, a.openSettings(p), false)); err != nil {
 			a.emergencyClose(p.v)
 			return fail("", fmt.Errorf("watcher registration: %w; vault closed", err))
 		}
@@ -113,7 +114,7 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 		a.emergencyClose(p.v)
 		return fail(label, err)
 	}
-	if _, err := wc.Call(ctx, registerRequest(p, h)); err != nil {
+	if _, err := wc.Call(ctx, registerRequest(p, h, a.openSettings(p), true)); err != nil {
 		a.emergencyClose(p.v)
 		return fail(label, fmt.Errorf("watcher registration: %w; vault closed", err))
 	}
@@ -126,9 +127,31 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 }
 
 // registerRequest registers an open place with its root and vault_id: the
-// watcher uses them to verify that it sees the same vault.
-func registerRequest(p *place, h *keyslot.Header) ipc.Request {
-	return ipc.Request{Op: ipc.OpRegister, Place: p.spec.Place, Root: p.spec.Root, VaultID: hex.EncodeToString(h.VaultID)}
+// watcher uses them to verify that it sees the same vault. The timers come
+// from the settings; nil settings means none. fresh means the vault was
+// mounted by this open.
+func registerRequest(p *place, h *keyslot.Header, s *config.Settings, fresh bool) ipc.Request {
+	r := ipc.Request{Op: ipc.OpRegister, Place: p.spec.Place, Root: p.spec.Root, VaultID: hex.EncodeToString(h.VaultID), Fresh: fresh}
+	if s != nil {
+		r.MaxOpen, r.IdleClose = s.MaxOpen, s.IdleClose
+	}
+	return r
+}
+
+// openSettings reads the settings of a vault just opened for its timers.
+// The vault stays open without them: settings are edited inside it. A
+// missing file means no timers; an unreadable one prints a WARNING, and
+// key removal and keyer close still close the vault.
+func (a *App) openSettings(p *place) *config.Settings {
+	s, err := config.LoadSettings(vault.SettingsPath(p.v.MountPoint()))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		a.say("WARNING: %s: settings: %v; max_open and idle_close are off until the next open", p.spec.Place, err)
+		return nil
+	}
+	return s
 }
 
 // emergencyClose runs a graceful, then a forced close without the close sequence.

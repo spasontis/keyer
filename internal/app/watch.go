@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/ipc"
@@ -74,6 +75,15 @@ func (a *App) watch(ctx context.Context, ready func(*watch.Watcher)) error {
 		Close: func(ctx context.Context, reason string) error {
 			return a.closeEverything(ctx, reason, reason == "watch-start", j)
 		},
+		ClosePlace: func(ctx context.Context, place, reason string) ([]string, error) {
+			return a.closeTimed(ctx, place, reason, j)
+		},
+	}
+	// Without idle time idle_close is off; the watcher warns per place.
+	if idle, err := a.P.Idle(); err == nil {
+		w.Idle = idle
+	} else {
+		w.Idle = unavailableIdle{err}
 	}
 	srv := &ipc.Server{Path: l.Socket(), Guard: guard, Handler: ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ipc.Response {
 		st := w.Status()
@@ -84,7 +94,11 @@ func (a *App) watch(ctx context.Context, ready func(*watch.Watcher)) error {
 			if err := a.checkRegister(ctx, l, req); err != nil {
 				return ipc.Response{Error: err.Error()}
 			}
-			if err := w.Register(req.Place); err != nil {
+			if err := w.Register(watch.Registration{
+				Place: req.Place, Fresh: req.Fresh,
+				MaxOpen:   time.Duration(req.MaxOpen) * time.Minute,
+				IdleClose: time.Duration(req.IdleClose) * time.Minute,
+			}); err != nil {
 				return ipc.Response{Error: err.Error()}
 			}
 			resp.Registered = w.Status().Registered
@@ -135,6 +149,11 @@ func (a *App) checkRegister(ctx context.Context, l config.Layout, req ipc.Reques
 	if err := config.ValidPlace(req.Place); err != nil {
 		return err
 	}
+	for _, m := range []int{req.MaxOpen, req.IdleClose} {
+		if m < 0 || m > config.MaxTimerMinutes {
+			return fmt.Errorf("timer %d minutes: expected 0 to %d", m, config.MaxTimerMinutes)
+		}
+	}
 	if req.Root == "" || req.VaultID == "" {
 		return fmt.Errorf("%w: request has no place root or vault_id", ErrForeignPlace)
 	}
@@ -158,6 +177,11 @@ func (a *App) checkRegister(ctx context.Context, l config.Layout, req ipc.Reques
 	}
 	return nil
 }
+
+// unavailableIdle reports why the platform has no idle time source.
+type unavailableIdle struct{ err error }
+
+func (u unavailableIdle) Idle(context.Context) (time.Duration, error) { return 0, u.err }
 
 func samePath(a, b string) bool {
 	ra, err1 := filepath.EvalSymlinks(a)
