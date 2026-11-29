@@ -115,6 +115,9 @@ func (n *supervisedNotifier) Run(ctx context.Context, ids []config.USBID, out ch
 	return n.inner.Run(ctx, ids, out)
 }
 
+// Prompter: none, webauthn.dll shows its own system dialog for the touch.
+func (windowsPlatform) Prompter() (Prompter, error) { return nil, nil }
+
 // Idle calls GetLastInputInfo in the user session of the watcher task.
 func (windowsPlatform) Idle() (watch.IdleSource, error) { return watch.LastInputIdle{}, nil }
 

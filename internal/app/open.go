@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/fido"
@@ -22,6 +23,10 @@ type OpenOptions struct {
 	PIN bool
 	// Phrase reads the recovery phrase from the terminal or a stdin pipe.
 	Phrase bool
+	// IfClosed is the script form: an open vault whose label matches is
+	// success without a key request (after watcher registration);
+	// otherwise the normal open. Exit 0 means the vault is open either way.
+	IfClosed bool
 }
 
 // ErrNotArmed means the watcher is not armed to accept an open vault.
@@ -76,7 +81,11 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 			a.emergencyClose(p.v)
 			return fail("", fmt.Errorf("watcher registration: %w; vault closed", err))
 		}
-		a.say("ok: %s already open", name)
+		if o.IfClosed {
+			a.say("ok: %s already open, key not queried", name)
+		} else {
+			a.say("ok: %s already open", name)
+		}
 		return nil
 	}
 	if serr != nil || cur == vault.StateFail {
@@ -168,6 +177,37 @@ func (a *App) emergencyClose(v vault.Vault) {
 	}
 }
 
+// TouchText is the notification text outside a terminal: the place name
+// only, no settings data.
+func TouchText(place string) string { return place + ": touch the key" }
+
+// promptNotifyTimeout bounds the notification program.
+const promptNotifyTimeout = 3 * time.Second
+
+// promptTouch prints the touch prompt. Without a terminal on stdin, stdout
+// or stderr (a desktop launcher, a script) the prompt also goes to the
+// platform notification. A failed notification is a WARNING: the open
+// continues, the key LED blinks anyway.
+func (a *App) promptTouch(ctx context.Context, name string) {
+	a.say("Touch key (%s)", name)
+	if a.isTerminal(a.In) && a.isTerminal(a.Out) && a.isTerminal(a.Err) {
+		return
+	}
+	pr, err := a.P.Prompter()
+	if err != nil {
+		a.say("WARNING: touch notification: %v", err)
+		return
+	}
+	if pr == nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, promptNotifyTimeout)
+	defer cancel()
+	if err := pr.Prompt(pctx, TouchText(name)); err != nil {
+		a.say("WARNING: touch notification: %v", err)
+	}
+}
+
 // requestHMAC writes the request to the journal with fsync and only then
 // queries the key. If the write fails, there is no request.
 func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, req fido.AssertRequest) (*secret.Buffer, error) {
@@ -193,7 +233,7 @@ func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *
 	if err != nil {
 		return nil, nil, err
 	}
-	a.say("Touch key (%s)", name)
+	a.promptTouch(ctx, name)
 	var last error = fido.ErrNoCredentials
 	for _, s := range slots {
 		out, err := a.requestHMAC(ctx, j, journal.OpenRequest, name, auth, s.Label, fido.AssertRequest{

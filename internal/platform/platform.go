@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 
 	"github.com/spasontis/keyer/internal/closer"
 	"github.com/spasontis/keyer/internal/config"
@@ -42,6 +43,10 @@ type Platform interface {
 	// Pinger returns OS service heartbeats; nil without error means no
 	// service.
 	Pinger() (watch.Pinger, error)
+	// Prompter returns the touch notification for an open without a
+	// terminal; nil without error means none (the system dialog or the key
+	// LED is the prompt).
+	Prompter() (Prompter, error)
 	// Idle returns the user input idle time source for idle_close; an
 	// error means idle_close is off.
 	Idle() (watch.IdleSource, error)
@@ -88,6 +93,7 @@ func (u Unimplemented) Notifier() (watch.Notifier, error) {
 	return nil, notImpl(u.Name, "device events")
 }
 func (u Unimplemented) Pinger() (watch.Pinger, error) { return nil, nil }
+func (u Unimplemented) Prompter() (Prompter, error)   { return nil, nil }
 func (u Unimplemented) Idle() (watch.IdleSource, error) {
 	return nil, notImpl(u.Name, "user idle time")
 }
@@ -106,6 +112,59 @@ func (u Unimplemented) Harden() error { return notImpl(u.Name, "process hardenin
 
 // Compile-time check: the stub covers the whole interface.
 var _ Platform = Unimplemented{}
+
+// Prompter shows a short text to the user outside a terminal.
+type Prompter interface {
+	Prompt(ctx context.Context, text string) error
+}
+
+// CommandPrompter runs a notification program by absolute path, without a
+// shell: argv is Args(text).
+type CommandPrompter struct {
+	Args   func(text string) []string
+	Runner closer.Runner
+}
+
+// Prompt runs the program; a non-zero exit is an error.
+func (c CommandPrompter) Prompt(ctx context.Context, text string) error {
+	r := c.Runner
+	if r == nil {
+		r = closer.ExecRunner{}
+	}
+	return r.Run(ctx, c.Args(text))
+}
+
+// NotifySendArgs is the Linux notification: notify-send over the session bus.
+func NotifySendArgs(path string) func(string) []string {
+	return func(text string) []string { return []string{path, "--app-name=Keyer", "Keyer", text} }
+}
+
+// OsascriptArgs is the macOS notification: display notification of
+// osascript. The text is quoted as an AppleScript string.
+func OsascriptArgs(path string) func(string) []string {
+	return func(text string) []string {
+		return []string{path, "-e", "display notification " + appleString(text) + ` with title "Keyer"`}
+	}
+}
+
+// appleString quotes s as an AppleScript string literal: backslash and
+// double quote are escaped, control characters dropped.
+func appleString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '\\' || r == '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
 
 // GuardFuncs is a Guard built from two functions.
 type GuardFuncs struct {

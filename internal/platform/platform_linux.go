@@ -140,6 +140,16 @@ func (linuxPlatform) Pinger() (watch.Pinger, error) {
 	return n, nil
 }
 
+// Prompter runs notify-send when installed (package libnotify-bin);
+// without it there is no notification, the key LED blinks.
+func (linuxPlatform) Prompter() (Prompter, error) {
+	ns, err := systemTool("notify-send")
+	if err != nil {
+		return nil, nil
+	}
+	return CommandPrompter{Args: NotifySendArgs(ns)}, nil
+}
+
 // Idle asks GNOME Mutter over the session bus through gdbus; other
 // desktops answer with an error and idle_close is off.
 func (linuxPlatform) Idle() (watch.IdleSource, error) {

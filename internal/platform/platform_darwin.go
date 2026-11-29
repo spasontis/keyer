@@ -64,6 +64,11 @@ func (Darwin) Notifier() (watch.Notifier, error) { return nil, nil }
 // Pinger: launchd accepts no heartbeats; KeepAlive provides restarts.
 func (Darwin) Pinger() (watch.Pinger, error) { return nil, nil }
 
+// Prompter shows a notification through osascript.
+func (Darwin) Prompter() (Prompter, error) {
+	return CommandPrompter{Args: OsascriptArgs("/usr/bin/osascript")}, nil
+}
+
 // Idle reads HIDIdleTime of IOHIDSystem through ioreg.
 func (Darwin) Idle() (watch.IdleSource, error) { return watch.IORegIdle{Path: watch.IORegPath}, nil }
 

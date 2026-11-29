@@ -171,6 +171,7 @@ type fakePlatform struct {
 	r         *rec
 	hardenErr error
 	authIDs   *idsLog
+	prompt    platform.Prompter
 }
 
 // idsLog records the device lists passed to Authenticator.
@@ -211,6 +212,9 @@ func (p *fakePlatform) IPC() (ipc.Guard, error) {
 	return platform.GuardFuncs{Dir: func(string) error { return nil }, Peer: func(net.Conn) error { return nil }}, nil
 }
 func (p *fakePlatform) Harden() error { return p.hardenErr }
+func (p *fakePlatform) Prompter() (platform.Prompter, error) {
+	return p.prompt, nil
+}
 
 type env struct {
 	t   *testing.T
