@@ -25,12 +25,18 @@ const usage = `keyer — key-bound session vaults
   keyer slot add <place> <label> [--phrase]  add a key slot
   keyer slot remove <place> <label> [--phrase]
                                              remove a slot
-  keyer open <place> [--pin|--phrase]        open a vault by key touch
+  keyer open <place> [--pin|--phrase] [--if-closed]
+                                             open a vault by key touch; --if-closed: an open
+                                             vault is success without a key request
   keyer close [all|<place>]                  stop clients and services, close vaults, SSH, lock screen;
                                              a place also closes open places of a higher level
   keyer run <client> [args]                  start a client from an open vault
+  keyer run <place>/<client> [args]          open the place if closed, then start the client
   keyer watch                                key removal watcher, max_open and idle_close timers
   keyer status                               vault and watcher state
+
+Exit codes: 0 success (for open: the vault is open), 1 error or refusal,
+2 invalid arguments.
 
 Secrets are not accepted as arguments or environment variables: the phrase
 is typed into the terminal or piped to stdin.
@@ -144,11 +150,11 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 		}
 		return errUsage
 	case "open":
-		pos, b, _, err := flags(rest, []string{"--pin", "--phrase"}, nil)
+		pos, b, _, err := flags(rest, []string{"--pin", "--phrase", "--if-closed"}, nil)
 		if err != nil || len(pos) != 1 {
 			return errUsage
 		}
-		return a.Open(ctx, pos[0], app.OpenOptions{PIN: b["--pin"], Phrase: b["--phrase"]})
+		return a.Open(ctx, pos[0], app.OpenOptions{PIN: b["--pin"], Phrase: b["--phrase"], IfClosed: b["--if-closed"]})
 	case "close":
 		if len(rest) > 1 {
 			return errUsage

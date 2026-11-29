@@ -19,6 +19,8 @@ func TestDispatchUsage(t *testing.T) {
 		{"open", "a", "b"},
 		{"open", "a", "--password", "secret"},
 		{"open", "a", "--pin=1234"},
+		{"open", "a", "--if-closed=yes"},
+		{"run"},
 		{"close", "a", "b"},
 		{"slot", "move", "a", "b"},
 		{"key", "remove", "a"},
@@ -33,5 +35,10 @@ func TestDispatchUsage(t *testing.T) {
 	// Valid arguments reach the command: the platform stub refuses.
 	if err := dispatch(context.Background(), a, []string{"open", "a", "--phrase"}, &bytes.Buffer{}); errors.Is(err, errUsage) || err == nil {
 		t.Fatalf("open --phrase: %v", err)
+	}
+	for _, args := range [][]string{{"open", "a", "--if-closed"}, {"run", "a/b"}, {"run", "b", "--x"}} {
+		if err := dispatch(context.Background(), a, args, &bytes.Buffer{}); errors.Is(err, errUsage) || err == nil {
+			t.Errorf("%q: %v", args, err)
+		}
 	}
 }

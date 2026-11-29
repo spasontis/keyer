@@ -35,6 +35,8 @@ type App struct {
 	VaultTimeout time.Duration
 	// Terminal reports whether a stream is a terminal; nil means term.IsTerminal.
 	Terminal func(f any) bool
+	// Start starts a client argv for keyer run; nil means os/exec, detached.
+	Start func(argv []string) error
 }
 
 // New returns the commands on this OS platform with the process I/O.
