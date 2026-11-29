@@ -146,6 +146,38 @@ same socket.
 - Spotlight is disabled for the mount point on macOS
   (`.metadata_never_index`, `-nobrowse` on attach).
 
+### 3.5. On-demand open
+
+Places are opened when a program needs them, not all up front.
+
+- `keyer open <place> --if-closed` — the script form. A place in state OPEN
+  whose `.keyer-id` matches the header is success without a key request,
+  after the watcher registration (§5.3). Otherwise the normal open. A plain
+  `keyer open` of an open place behaves the same; the flag fixes this as a
+  contract for scripts.
+- `keyer run <place>/<client> [args]` — opens the place as `keyer open
+  <place> --if-closed` does (journal, watcher registration, timers §5.4),
+  then checks the mount and the links (§3.4) and starts the client from the
+  settings of that place. The settings are inside the vault, so a closed
+  place cannot be searched for the client: the place is named. A failed or
+  cancelled open starts nothing. `keyer run <client>` without a place
+  searches the open vaults, as before. A place and a client name cannot
+  contain `/`, so the form is unambiguous.
+- Exit codes of all commands: 0 success (for `open`: the vault is open),
+  1 error or refusal, 2 invalid arguments.
+- Touch prompt: `Touch key (<place>)` on stderr. When stdin, stdout or
+  stderr is not a terminal (desktop launcher, script), the prompt also goes
+  to a notification: Linux — `notify-send` from the system directories
+  (package libnotify-bin), none if absent, the key LED blinks anyway;
+  macOS — `osascript -e 'display notification ...'`; Windows — none,
+  `webauthn.dll` shows its own system dialog. The text is `<place>: touch
+  the key`: no secrets, no settings data. The notification program gets 3 s;
+  a failure is a WARNING and the open continues.
+- `keyer run <place>/<client>` hardens its own process like `keyer open`
+  (§8); a client started by it inherits `RLIMIT_CORE=0` on Linux and macOS.
+- Launcher examples with placeholder paths: `contrib/linux/keyer-telegram.desktop`,
+  `contrib/darwin/keyer-run-telegram.sh`.
+
 ## 4. Vault key
 
 ### 4.1. Derivation
@@ -524,7 +556,7 @@ the core interfaces and are selected by file name suffix.
 | `internal/config` | `settings.go`, `paths.go` (interface) | `paths_linux.go` | `paths_darwin.go` | `paths_windows.go` |
 | `internal/ipc` | `ipc.go` (protocol) | `peer_linux.go` | `peer_darwin.go` | `peer_windows.go` |
 | `internal/secret` | `secret.go` (`Buffer`, `Wipe`) | `mlock_linux.go`, `harden_linux.go` | `mlock_darwin.go`, `harden_darwin.go` | `mlock_windows.go`, `harden_windows.go` |
-| `contrib` | — | `keyer-watch.service`, `70-keyer.rules` | `keyer.watch.plist` | `keyer-watch.xml` |
+| `contrib` | — | `keyer-watch.service`, `70-keyer.rules`, `keyer-telegram.desktop` | `keyer.watch.plist`, `keyer-run-telegram.sh` | `keyer-watch.xml` |
 
 ## 10. Tests
 
@@ -538,6 +570,7 @@ the core interfaces and are selected by file name suffix.
 | Device list | default list for an empty `keys.json`; custom list with another vendor in the watcher, the key backends and `keyer check`; invalid entries refused | development machine |
 | FAILED counts as LOCKED | fake `Presence` that fails and hangs: close is called; a failed journal write means no open | development machine |
 | Close | `sleep` processes from a temp directory; fake `ssh`, `ssh-add`, `loginctl`, `fusermount3` log their calls to a file | development machine |
+| On-demand open | `open --if-closed` on open and closed places; `run <place>/<client>` opens, then starts a fake client; a failed or cancelled open starts nothing; the notification only without a terminal, a failed one does not block | development machine |
 | Levels and timers | settings bounds; level groups in order; cascade selection; `max_open` and `idle_close` with a fake clock and a fake idle source; idle output parsers for all three OSes | development machine |
 | gocryptfs | test with the `integration` tag, skipped without `gocryptfs` | after installing the package |
 | Vulnerabilities | `govulncheck ./...` | development machine |

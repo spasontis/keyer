@@ -1,0 +1,26 @@
+# Desktop launcher: opens the place on demand and starts a client from it.
+#
+# keyer run personal/telegram opens the place "personal" if it is closed
+# (key touch; a notify-send notification asks for it when libnotify-bin is
+# installed), then starts client "telegram" from the settings inside the
+# vault. If the open fails or is cancelled, nothing starts.
+#
+# Install without root:
+#   install -m 0644 keyer-telegram.desktop ~/.local/share/applications/
+#
+# WARNING: the program path, the place and the client names are examples;
+# replace them. Exec does not expand ~ or variables.
+#
+# WARNING: the client's own launcher (the one installed with the program)
+# starts it without Keyer, and with the place closed the client finds a
+# dangling profile link. Hide or remove that launcher.
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Telegram (Keyer)
+Comment=Open the place by key touch and start the client
+Exec=/home/example/.local/bin/keyer run personal/telegram
+Terminal=false
+StartupNotify=false
+Categories=Network;

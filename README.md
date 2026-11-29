@@ -35,17 +35,28 @@ the built-in default list covers Yubico FIDO devices only.
 - `keyer slot add|remove <place> <label>` — add or remove a key slot.
 - `keyer enroll <place> <label>` — `init` with this key if the place does not
   exist, otherwise add a slot for it.
-- `keyer open <place> [--pin|--phrase]` — open a vault by touch; fallbacks are
-  the PIN typed into the libfido2 tool or the recovery phrase.
+- `keyer open <place> [--pin|--phrase] [--if-closed]` — open a vault by
+  touch; fallbacks are the PIN typed into the libfido2 tool or the recovery
+  phrase. With `--if-closed` an open vault is success without a key request
+  (for scripts). Without a terminal the touch prompt is also a desktop
+  notification (Linux `notify-send`, macOS `osascript`).
 - `keyer close [all|<place>]` — stop clients and services, close the vault,
   drop SSH sessions and agent keys, lock the screen. Places close by
   sensitivity level (`level` in the settings), highest first; closing one
   place also closes the open places with a higher level.
-- `keyer run <client>` — start a client after checking the vault label.
+- `keyer run <client>` — start a client from an open vault after checking
+  the vault label.
+- `keyer run <place>/<client>` — open the place on demand if it is closed,
+  then start the client; nothing starts if the open fails. Launcher
+  examples: `contrib/linux/keyer-telegram.desktop`,
+  `contrib/darwin/keyer-run-telegram.sh`.
 - `keyer watch` — key removal watcher (user service); also closes a place
   after `max_open` minutes open or `idle_close` minutes of user input idle
   time from its settings.
 - `keyer status` — vault and watcher state.
+
+Exit codes: 0 success (for `open`: the vault is open), 1 error or refusal,
+2 invalid arguments.
 
 Design, per-OS choices and the threat model: `docs/design.md`.
 Manual verification steps with a real key: `docs/manual-checks.md`.

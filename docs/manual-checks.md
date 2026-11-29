@@ -197,6 +197,27 @@ the SSH agent is not cleared.
    service log and one `idle-unavailable` journal entry per open; `max_open`
    still closes the place.
 
+### 1.8. On-demand open from a launcher
+
+1. Settings of `test`: the fake client `c`. `keyer close test`, then
+   `keyer open test --if-closed; echo $?`.
+   Expected: touch requested, exit 0; repeated: `ok: test already open, key
+   not queried`, exit 0, no `open-request` in the journal.
+2. Adjust and install `contrib/linux/keyer-telegram.desktop` with `Exec=...
+   keyer run test/c`; `keyer close test`; start the entry from the GNOME
+   application grid.
+   Expected: a notification `test: touch the key` (with libnotify-bin); after
+   the touch the vault opens and the fake client runs; the journal has
+   `open-request`, `open-ok`.
+3. Start it again with the place open.
+   Expected: no notification, no touch, a second client process.
+4. `keyer close test`, start the entry, do not touch the key until the
+   timeout (60 s).
+   Expected: no client process, the vault stays closed, `open-fail` in the
+   journal.
+5. Without libnotify-bin (`notify-send` absent): the entry still opens after
+   the touch, no notification, the key LED blinks.
+
 ## 2. macOS
 
 ### 2.1. Setup
@@ -253,6 +274,18 @@ the SSH agent is not cleared.
    Expected: `test` closes within 2–2.5 minutes; `close-timer` with detail
    `idle-close`; no `idle-unavailable` entry.
 
+### 2.5. On-demand open from a launcher
+
+1. Step 1 of §1.8.
+   Expected: as in §1.8.
+2. Automator application from `contrib/darwin/keyer-run-telegram.sh` with
+   `keyer run test/c`; close `test`, start the application from Finder.
+   Expected: a notification `test: touch the key` (allow notifications for
+   Script Editor or osascript when asked); after the touch the disk image is
+   attached and the fake client runs.
+3. Steps 3 and 4 of §1.8.
+   Expected: as in §1.8.
+
 ## 3. Windows
 
 ### 3.1. Setup (administrator, once)
@@ -305,6 +338,16 @@ the SSH agent is not cleared.
    Expected: `test` closes within 2–2.5 minutes; `close-timer` with detail
    `idle-close`; no `idle-unavailable` entry. A watcher started outside the
    user session (service account) would see no input: record the result.
+
+### 3.5. On-demand open from a shortcut
+
+1. `keyer open test --if-closed` in PowerShell, then `$LASTEXITCODE`.
+   Expected: the Windows Hello dialog, exit 0; repeated: no dialog, exit 0.
+2. A desktop shortcut with target `C:\example\keyer.exe run test/c`;
+   close `test`, start the shortcut.
+   Expected: the Windows Hello dialog is the prompt (no extra
+   notification); after the touch the volume is mounted and the client
+   runs. Cancelling the dialog starts nothing and leaves the vault closed.
 
 ## 4. Result
 
