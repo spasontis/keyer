@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -32,6 +33,31 @@ type Settings struct {
 	SSH      SSH       `json:"ssh"`
 	// LockFirst locks the screen as the first close step instead of the last.
 	LockFirst bool `json:"lock_first,omitempty"`
+	// Level is the sensitivity level of the place, 0 to MaxLevel; higher is
+	// more sensitive. A close of several places closes higher levels first;
+	// keyer close <place> also closes open places with a higher level.
+	Level int `json:"level,omitempty"`
+	// MaxOpen is the longest time the place stays open, in minutes; 0 is off.
+	MaxOpen int `json:"max_open,omitempty"`
+	// IdleClose closes the place after this much user input idle time, in
+	// minutes; 0 is off.
+	IdleClose int `json:"idle_close,omitempty"`
+}
+
+// MaxLevel is the highest sensitivity level.
+const MaxLevel = 9
+
+// MaxTimerMinutes bounds max_open and idle_close: 7 days.
+const MaxTimerMinutes = 7 * 24 * 60
+
+// MaxOpenDuration returns max_open as a duration; 0 is off.
+func (s *Settings) MaxOpenDuration() time.Duration {
+	return time.Duration(s.MaxOpen) * time.Minute
+}
+
+// IdleCloseDuration returns idle_close as a duration; 0 is off.
+func (s *Settings) IdleCloseDuration() time.Duration {
+	return time.Duration(s.IdleClose) * time.Minute
 }
 
 // Client is a program whose profile is stored in the vault.
@@ -249,6 +275,15 @@ func (s *Settings) Validate() error {
 		if err := absPath(s.SSH.ControlDir); err != nil {
 			return bad("ssh.control_dir: %v", err)
 		}
+	}
+	if s.Level < 0 || s.Level > MaxLevel {
+		return bad("level %d: expected 0 to %d", s.Level, MaxLevel)
+	}
+	if s.MaxOpen < 0 || s.MaxOpen > MaxTimerMinutes {
+		return bad("max_open %d: expected 0 to %d minutes", s.MaxOpen, MaxTimerMinutes)
+	}
+	if s.IdleClose < 0 || s.IdleClose > MaxTimerMinutes {
+		return bad("idle_close %d: expected 0 to %d minutes", s.IdleClose, MaxTimerMinutes)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExampleSettings(t *testing.T) {
@@ -250,5 +251,42 @@ func TestLayout(t *testing.T) {
 	}
 	if err := (Layout{Data: "rel"}).Validate(); err == nil {
 		t.Fatal("relative directory accepted")
+	}
+}
+
+func TestSettingsLevelAndTimers(t *testing.T) {
+	base := `{"format":1,"clients":[],"ssh":{}`
+	s, err := ParseSettings([]byte(base + `}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Level != 0 || s.MaxOpenDuration() != 0 || s.IdleCloseDuration() != 0 {
+		t.Fatalf("defaults: %+v", s)
+	}
+	s, err = ParseSettings([]byte(base + `,"level":9,"max_open":120,"idle_close":15}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Level != 9 || s.MaxOpenDuration() != 2*time.Hour || s.IdleCloseDuration() != 15*time.Minute {
+		t.Fatalf("parsed: %+v", s)
+	}
+	if _, err := ParseSettings([]byte(base + `,"max_open":10080,"idle_close":10080}`)); err != nil {
+		t.Fatalf("upper bound: %v", err)
+	}
+	bad := map[string]string{
+		"level negative":      `,"level":-1}`,
+		"level too high":      `,"level":10}`,
+		"level fraction":      `,"level":1.5}`,
+		"level string":        `,"level":"1"}`,
+		"max_open negative":   `,"max_open":-5}`,
+		"max_open too long":   `,"max_open":10081}`,
+		"idle_close negative": `,"idle_close":-1}`,
+		"idle_close too long": `,"idle_close":10081}`,
+		"idle_close fraction": `,"idle_close":0.5}`,
+	}
+	for name, tail := range bad {
+		if _, err := ParseSettings([]byte(base + tail)); !errors.Is(err, ErrSettings) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
