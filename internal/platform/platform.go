@@ -42,6 +42,9 @@ type Platform interface {
 	// Pinger returns OS service heartbeats; nil without error means no
 	// service.
 	Pinger() (watch.Pinger, error)
+	// Idle returns the user input idle time source for idle_close; an
+	// error means idle_close is off.
+	Idle() (watch.IdleSource, error)
 	// Procs returns the processes of the current user.
 	Procs() (closer.Procs, error)
 	// Locker returns the screen lock.
@@ -85,6 +88,9 @@ func (u Unimplemented) Notifier() (watch.Notifier, error) {
 	return nil, notImpl(u.Name, "device events")
 }
 func (u Unimplemented) Pinger() (watch.Pinger, error) { return nil, nil }
+func (u Unimplemented) Idle() (watch.IdleSource, error) {
+	return nil, notImpl(u.Name, "user idle time")
+}
 func (u Unimplemented) Procs() (closer.Procs, error) {
 	return nil, notImpl(u.Name, "processes")
 }

@@ -140,6 +140,16 @@ func (linuxPlatform) Pinger() (watch.Pinger, error) {
 	return n, nil
 }
 
+// Idle asks GNOME Mutter over the session bus through gdbus; other
+// desktops answer with an error and idle_close is off.
+func (linuxPlatform) Idle() (watch.IdleSource, error) {
+	g, err := systemTool("gdbus")
+	if err != nil {
+		return nil, err
+	}
+	return watch.MutterIdle{Path: g}, nil
+}
+
 func (linuxPlatform) Procs() (closer.Procs, error) { return closer.NewProcFS(), nil }
 
 func (linuxPlatform) Locker() (closer.Locker, error) {

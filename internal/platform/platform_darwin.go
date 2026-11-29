@@ -64,6 +64,9 @@ func (Darwin) Notifier() (watch.Notifier, error) { return nil, nil }
 // Pinger: launchd accepts no heartbeats; KeepAlive provides restarts.
 func (Darwin) Pinger() (watch.Pinger, error) { return nil, nil }
 
+// Idle reads HIDIdleTime of IOHIDSystem through ioreg.
+func (Darwin) Idle() (watch.IdleSource, error) { return watch.IORegIdle{Path: watch.IORegPath}, nil }
+
 // Procs uses sysctl kern.proc.uid and lsof.
 func (Darwin) Procs() (closer.Procs, error) { return closer.DarwinProcs{}, nil }
 
