@@ -164,7 +164,7 @@ func TestProcFSCloserKill(t *testing.T) {
 	ctx := context.Background()
 	waitFor(t, func() bool { f, _ := ps.Find(ctx, []string{cl}); return len(f) == 1 })
 	cr := &Closer{Procs: ps, Grace: 300 * time.Millisecond, Poll: 20 * time.Millisecond}
-	rep := cr.Close(ctx, Plan{Reason: "test", Clients: []string{cl}})
+	rep := cr.Close(ctx, Plan{Reason: "test", Groups: []Group{{Clients: []string{cl}}}})
 	if err := rep.Err(); err != nil && !strings.Contains(err.Error(), "screen") {
 		t.Fatalf("report: %v", err)
 	}

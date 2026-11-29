@@ -184,9 +184,11 @@ func TestCloseOrder(t *testing.T) {
 	c, j := newCloser(tr, procs)
 	v := openFake(t, tr, "sessions")
 	rep := c.Close(context.Background(), Plan{
-		Clients:        []string{"/opt/tg/Telegram"},
-		Services:       []Service{{Name: "serve", Stop: []string{fk("systemctl"), "stop"}, Match: []string{"/opt/srv/serve"}}},
-		Vaults:         []vault.Vault{v},
+		Groups: []Group{{
+			Clients:  []string{"/opt/tg/Telegram"},
+			Services: []Service{{Name: "serve", Stop: []string{fk("systemctl"), "stop"}, Match: []string{"/opt/srv/serve"}}},
+			Vaults:   []vault.Vault{v},
+		}},
 		SSHControlDirs: []string{t.TempDir()},
 		AgentClear:     true, LockScreen: true,
 	})
@@ -217,7 +219,7 @@ func TestCloseOrder(t *testing.T) {
 func TestCloseLockFirst(t *testing.T) {
 	tr := &trace{}
 	c, _ := newCloser(tr, newProcs(tr, Proc{1, "/c"}))
-	c.Close(context.Background(), Plan{Clients: []string{"/c"}, LockScreen: true, LockFirst: true})
+	c.Close(context.Background(), Plan{Groups: []Group{{Clients: []string{"/c"}}}, LockScreen: true, LockFirst: true})
 	if tr.index("lock") != 0 || tr.index("term 1") != 1 {
 		t.Fatalf("lock not first:\n%s", tr)
 	}
@@ -228,7 +230,7 @@ func TestCloseStubbornKilled(t *testing.T) {
 	procs := newProcs(tr, Proc{7, "/c"})
 	procs.stubborn[7] = true
 	c, _ := newCloser(tr, procs)
-	rep := c.Close(context.Background(), Plan{Clients: []string{"/c"}})
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Clients: []string{"/c"}}}})
 	if err := rep.Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -246,9 +248,11 @@ func TestCloseContinuesAfterErrors(t *testing.T) {
 	c.Locker = &fakeLocker{tr: tr, err: errors.New("screen not locked")}
 	v := openFake(t, tr, "a")
 	rep := c.Close(context.Background(), Plan{
-		Clients:    []string{"/c"},
-		Services:   []Service{{Name: "secret-svc", Stop: []string{fk("systemctl")}}},
-		Vaults:     []vault.Vault{v},
+		Groups: []Group{{
+			Clients:  []string{"/c"},
+			Services: []Service{{Name: "secret-svc", Stop: []string{fk("systemctl")}}},
+			Vaults:   []vault.Vault{v},
+		}},
 		AgentClear: true, LockScreen: true,
 	})
 	err := rep.Err()
@@ -308,7 +312,7 @@ func TestVaultBusyThenHolders(t *testing.T) {
 			v.CloseErr = nil
 		}
 	}
-	rep := c.Close(context.Background(), Plan{Vaults: []vault.Vault{v}})
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{v}}}})
 	if err := rep.Err(); err != nil {
 		t.Fatalf("%v\n%s", err, tr)
 	}
@@ -325,7 +329,7 @@ func TestVaultStuckFailed(t *testing.T) {
 	c, _ := newCloser(tr, newProcs(tr))
 	v := openFake(t, tr, "a")
 	v.Stuck = true
-	rep := c.Close(context.Background(), Plan{Vaults: []vault.Vault{v}, LockScreen: true})
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{v}}}, LockScreen: true})
 	if err := rep.Err(); len(rep.Failed) != 1 || err == nil || !strings.Contains(err.Error(), "FAILED") {
 		t.Fatalf("FAILED not reported: %+v", rep)
 	}
@@ -348,7 +352,7 @@ func TestVaultStateErrorStillClosed(t *testing.T) {
 	c, _ := newCloser(tr, newProcs(tr))
 	v := openFake(t, tr, "a")
 	v.StateErr = errors.New("mount poll failed")
-	rep := c.Close(context.Background(), Plan{Vaults: []vault.Vault{v}})
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{v}}}})
 	if tr.index("vault a force=false") < 0 || tr.index("vault a force=true") < 0 {
 		t.Fatalf("vault with unknown state not closed:\n%s", tr)
 	}
@@ -408,7 +412,7 @@ func TestCloseKillNotConfirmed(t *testing.T) {
 	procs.immortal[9] = true
 	c, _ := newCloser(tr, procs)
 	start := time.Now()
-	rep := c.Close(context.Background(), Plan{Clients: []string{"/c"}, LockScreen: true})
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Clients: []string{"/c"}}}, LockScreen: true})
 	if err := rep.Err(); err == nil || !strings.Contains(err.Error(), "still alive after forced termination") {
 		t.Fatalf("step error: %v", err)
 	}
@@ -437,7 +441,7 @@ func TestVaultClosedAfterTotalExhausted(t *testing.T) {
 	parent, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	time.Sleep(20 * time.Millisecond)
-	rep := c.Close(parent, Plan{Clients: []string{"/c"}, Vaults: []vault.Vault{v}, AgentClear: true})
+	rep := c.Close(parent, Plan{Groups: []Group{{Clients: []string{"/c"}, Vaults: []vault.Vault{v}}}, AgentClear: true})
 	if len(rep.Failed) != 0 {
 		t.Fatalf("vault not closed: %v\n%s", rep.Err(), tr)
 	}
@@ -458,7 +462,7 @@ func TestClosedVaultStillClosed(t *testing.T) {
 	c, _ := newCloser(tr, newProcs(tr))
 	v := openFake(t, tr, "b")
 	v.SetState(vault.StateClosed)
-	rep := c.Close(context.Background(), Plan{Vaults: []vault.Vault{v}})
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{v}}}})
 	if err := rep.Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +473,71 @@ func TestClosedVaultStillClosed(t *testing.T) {
 
 func TestMaxDuration(t *testing.T) {
 	c := &Closer{}
-	if got, want := c.MaxDuration(2), 15*time.Second+2*(10*time.Second+10*time.Second)+10*time.Second; got != want {
+	if got, want := c.MaxDuration(1, 2), 15*time.Second+2*(10*time.Second+10*time.Second)+10*time.Second; got != want {
 		t.Fatalf("%v, expected %v", got, want)
+	}
+}
+
+func TestMaxDurationGroups(t *testing.T) {
+	c := &Closer{}
+	// Three levels with one vault each: 3*15 + 3*20 + 10 s.
+	if got, want := c.MaxDuration(3, 3), 115*time.Second; got != want {
+		t.Fatalf("%v, expected %v", got, want)
+	}
+}
+
+// TestCloseGroupsInOrder: a group is closed completely (clients, services,
+// vault) before the next group starts; SSH and screen run once at the end.
+func TestCloseGroupsInOrder(t *testing.T) {
+	tr := &trace{}
+	procs := newProcs(tr, Proc{1, "/opt/high/client"}, Proc{2, "/opt/high/serve"}, Proc{3, "/opt/low/client"}, Proc{4, "/opt/low/serve"})
+	c, j := newCloser(tr, procs)
+	high := openFake(t, tr, "high")
+	low := openFake(t, tr, "low")
+	rep := c.Close(context.Background(), Plan{
+		Groups: []Group{
+			{Clients: []string{"/opt/high/client"}, Services: []Service{{Name: "hs", Match: []string{"/opt/high/serve"}}}, Vaults: []vault.Vault{high}},
+			{Clients: []string{"/opt/low/client"}, Services: []Service{{Name: "ls", Match: []string{"/opt/low/serve"}}}, Vaults: []vault.Vault{low}},
+		},
+		AgentClear: true, LockScreen: true,
+	})
+	if err := rep.Err(); err != nil {
+		t.Fatal(err)
+	}
+	order := []string{"term 1", "term 2", "vault high force=false", "term 3", "term 4", "vault low force=false", "run " + fk("ssh-add") + " -D", "lock"}
+	last := -1
+	for _, s := range order {
+		i := tr.index(s)
+		if i <= last {
+			t.Fatalf("order broken at %q:\n%s", s, tr)
+		}
+		last = i
+	}
+	// Service labels are numbered through the plan.
+	var labels []string
+	for _, s := range rep.Steps {
+		if s.Step == StepServices {
+			labels = append(labels, s.Name)
+		}
+	}
+	if strings.Join(labels, ",") != "service-1,service-2" {
+		t.Fatalf("service labels %v", labels)
+	}
+	if n := strings.Count(strings.Join(j.Events(), ","), journal.CloseStart); n != 1 {
+		t.Fatalf("close-start %d times", n)
+	}
+	if vs := (Plan{Groups: []Group{{Vaults: []vault.Vault{high}}, {Vaults: []vault.Vault{low}}}}).Vaults(); len(vs) != 2 || vs[0].Name() != "high" {
+		t.Fatalf("Vaults %v", vs)
+	}
+}
+
+// TestCloseGroupsLockFirst: lock_first locks once, before the first group.
+func TestCloseGroupsLockFirst(t *testing.T) {
+	tr := &trace{}
+	c, _ := newCloser(tr, newProcs(tr))
+	a, b := openFake(t, tr, "a"), openFake(t, tr, "b")
+	c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{a}}, {Vaults: []vault.Vault{b}}}, LockScreen: true, LockFirst: true})
+	if i := tr.index("lock"); i != 0 || strings.Count(tr.String(), "lock") != 1 {
+		t.Fatalf("lock:\n%s", tr)
 	}
 }

@@ -65,12 +65,20 @@ type Service struct {
 	Match []string
 }
 
-// Plan — what to close.
-type Plan struct {
-	Reason   string
+// Group — the clients, services and vaults of places with one sensitivity
+// level.
+type Group struct {
 	Clients  []string // client program paths
 	Services []Service
 	Vaults   []vault.Vault
+}
+
+// Plan — what to close. Groups run in order, each one completely (clients,
+// services, vaults) before the next starts: the caller orders them by
+// descending sensitivity level.
+type Plan struct {
+	Reason string
+	Groups []Group
 	// SSHControlDirs — ControlPath directories; sockets in them are closed.
 	SSHControlDirs []string
 	// AgentClear — ssh-add -D.
@@ -79,6 +87,15 @@ type Plan struct {
 	LockScreen bool
 	// LockFirst — screen lock as the first step.
 	LockFirst bool
+}
+
+// Vaults returns the vaults of all groups in order.
+func (p Plan) Vaults() []vault.Vault {
+	var out []vault.Vault
+	for _, g := range p.Groups {
+		out = append(out, g.Vaults...)
+	}
+	return out
 }
 
 // Close steps for the journal and the report.
@@ -136,9 +153,10 @@ type Closer struct {
 	Grace time.Duration
 	// StepTimeout — timeout of one step (5 s).
 	StepTimeout time.Duration
-	// Total — timeout of the client and service steps (15 s, estimate). Vault, SSH and screen
-	// are not included: each vault has its own VaultTotal, SSH and screen have
-	// StepTimeout, so slow clients do not take time from unmounting.
+	// Total — timeout of the client and service steps of one group (15 s,
+	// estimate). Vault, SSH and screen are not included: each vault has its
+	// own VaultTotal, SSH and screen have StepTimeout, so slow clients do not
+	// take time from unmounting.
 	Total time.Duration
 	// VaultTotal — timeout of graceful close and holders for one vault (10 s).
 	// Forced close and the check after it each get StepTimeout
@@ -186,11 +204,12 @@ func (c *Closer) record(rep *Report, step, name string, err error) {
 	_ = c.Journal.Write(e)
 }
 
-// MaxDuration — upper bound of Close for a plan with n vaults: clients and
-// services, VaultTotal and two StepTimeout per vault, SSH, screen.
-func (c *Closer) MaxDuration(n int) time.Duration {
+// MaxDuration — upper bound of Close for a plan with the given number of
+// groups and vaults: Total per group for clients and services, VaultTotal
+// and two StepTimeout per vault, SSH, screen.
+func (c *Closer) MaxDuration(groups, vaults int) time.Duration {
 	c.defaults()
-	return c.Total + time.Duration(n)*(c.VaultTotal+2*c.StepTimeout) + 2*c.StepTimeout
+	return time.Duration(groups)*c.Total + time.Duration(vaults)*(c.VaultTotal+2*c.StepTimeout) + 2*c.StepTimeout
 }
 
 // Close executes the plan. Returns the report; step errors are in it, not
@@ -202,39 +221,16 @@ func (c *Closer) MaxDuration(n int) time.Duration {
 func (c *Closer) Close(ctx context.Context, p Plan) *Report {
 	c.defaults()
 	base := context.WithoutCancel(ctx)
-	ctx, cancel := context.WithTimeout(ctx, c.Total)
-	defer cancel()
 	rep := &Report{}
 	_ = c.Journal.Write(journal.Entry{Event: journal.CloseStart, Detail: p.Reason})
 
 	if p.LockScreen && p.LockFirst {
 		c.lock(rep)
 	}
-	c.stepProcs(ctx, rep, StepClients, "", func(sctx context.Context) ([]Proc, error) {
-		return c.find(sctx, p.Clients)
-	})
-	// Service names and stop program output are settings data from the vault.
-	// The journal and the report, stored outside the vault, get the service number in
-	// settings.json order and the exit code without stderr.
-	for i, s := range p.Services {
-		s := s
-		label := ServiceLabel(i)
-		if len(s.Stop) > 0 {
-			sctx, scancel := context.WithTimeout(ctx, c.StepTimeout)
-			err := c.run(sctx, s.Stop)
-			scancel()
-			if err != nil {
-				c.record(rep, StepServices, label+" stop", redactRun(err))
-			}
-		}
-		c.stepProcs(ctx, rep, StepServices, label, func(sctx context.Context) ([]Proc, error) {
-			return c.find(sctx, s.Match)
-		})
-	}
-	for _, v := range p.Vaults {
-		vctx, vcancel := context.WithTimeout(base, c.VaultTotal)
-		c.closeVault(vctx, base, rep, v)
-		vcancel()
+	// Service labels are numbered through the whole plan.
+	next := 0
+	for _, g := range p.Groups {
+		c.closeGroup(ctx, base, rep, g, &next)
 	}
 	if len(p.SSHControlDirs) > 0 || p.AgentClear {
 		sctx, scancel := context.WithTimeout(base, c.StepTimeout)
@@ -252,6 +248,40 @@ func (c *Closer) Close(ctx context.Context, p Plan) *Report {
 	}
 	_ = c.Journal.Write(journal.Entry{Event: journal.CloseDone, Result: res, Detail: detail})
 	return rep
+}
+
+// closeGroup closes the clients, services and vaults of one group. Clients
+// and services share Total from ctx; vaults get their own timeouts from base.
+func (c *Closer) closeGroup(parent, base context.Context, rep *Report, g Group, next *int) {
+	ctx, cancel := context.WithTimeout(parent, c.Total)
+	defer cancel()
+	c.stepProcs(ctx, rep, StepClients, "", func(sctx context.Context) ([]Proc, error) {
+		return c.find(sctx, g.Clients)
+	})
+	// Service names and stop program output are settings data from the vault.
+	// The journal and the report, stored outside the vault, get the service number in
+	// settings.json order and the exit code without stderr.
+	for _, s := range g.Services {
+		s := s
+		label := ServiceLabel(*next)
+		*next++
+		if len(s.Stop) > 0 {
+			sctx, scancel := context.WithTimeout(ctx, c.StepTimeout)
+			err := c.run(sctx, s.Stop)
+			scancel()
+			if err != nil {
+				c.record(rep, StepServices, label+" stop", redactRun(err))
+			}
+		}
+		c.stepProcs(ctx, rep, StepServices, label, func(sctx context.Context) ([]Proc, error) {
+			return c.find(sctx, s.Match)
+		})
+	}
+	for _, v := range g.Vaults {
+		vctx, vcancel := context.WithTimeout(base, c.VaultTotal)
+		c.closeVault(vctx, base, rep, v)
+		vcancel()
+	}
 }
 
 // ServiceLabel — service name in the journal and the report: number in
