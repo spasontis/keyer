@@ -16,7 +16,8 @@
   systemd WatchdogSec: a hang is caught by the in-process watchdog.
   ExitTimeOut is the time between SIGTERM and SIGKILL on stop, with margin
   for the close sequence: closer.MaxDuration is 45 s for one vault, 65 s
-  for two, 85 s for three.
+  for two, 85 s for three in one level, 115 s for three levels with one
+  vault each.
 -->
 <plist version="1.0">
 <dict>

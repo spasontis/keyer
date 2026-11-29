@@ -26,9 +26,10 @@ const usage = `keyer — key-bound session vaults
   keyer slot remove <place> <label> [--phrase]
                                              remove a slot
   keyer open <place> [--pin|--phrase]        open a vault by key touch
-  keyer close [all|<place>]                  stop clients and services, close vaults, SSH, lock screen
+  keyer close [all|<place>]                  stop clients and services, close vaults, SSH, lock screen;
+                                             a place also closes open places of a higher level
   keyer run <client> [args]                  start a client from an open vault
-  keyer watch                                key removal watcher
+  keyer watch                                key removal watcher, max_open and idle_close timers
   keyer status                               vault and watcher state
 
 Secrets are not accepted as arguments or environment variables: the phrase

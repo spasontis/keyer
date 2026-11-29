@@ -21,7 +21,7 @@ process can replace the watcher or read memory.
 | Session vault | Linux — gocryptfs (FUSE, no root); macOS — encrypted `hdiutil` sparsebundle; Windows — cppcryptfs (gocryptfs format) |
 | Vault key | One random master key per vault; each hardware key and the recovery phrase wrap it in a separate slot (HKDF-SHA256, AES-256-GCM) |
 | Watcher | Linux — netlink uevent and sysfs polling; macOS — `ioreg` polling; Windows — `CM_Register_Notification` and SetupAPI polling. Watchdog in the process and in the OS service manager |
-| Close | Clients → services → vault → SSH → screen; a failed step does not stop the following ones |
+| Close | Clients → services → vault for each sensitivity level, highest first → SSH → screen; a failed step does not stop the following ones |
 | Journal | JSON lines outside the vault, written with `fsync` before the key is queried, SHA-256 hash chain, no secrets |
 | Dependencies | Only `golang.org/x/sys` and `golang.org/x/term` |
 
@@ -224,9 +224,21 @@ Unencrypted on the machine, besides `keyer.json`:
 - the OS service log (journald, macOS `log`) — the same `error:` lines as in
   the terminal.
 
-Settings (clients, links, services, the `ControlPath` directory) are stored
-inside the vault, `mnt/.keyer/settings.json`. Example with placeholder paths:
-`docs/settings.example.json`. The device list is not a vault setting: it is
+Settings (clients, links, services, the `ControlPath` directory, the
+sensitivity level and the timers) are stored inside the vault,
+`mnt/.keyer/settings.json`. Example with placeholder paths:
+`docs/settings.example.json`. Fields:
+
+| Field | Meaning |
+|---|---|
+| `format` | 1 |
+| `clients` | programs with profiles in the vault: `name`, `exec` (absolute path first), optional `match`, `links` |
+| `services` | `name`, `stop` (argument array, no shell), `match` |
+| `ssh.control_dir` | `ControlPath` directory; empty skips the socket step |
+| `lock_first` | lock the screen as the first close step instead of the last |
+| `level` | sensitivity level, integer 0–9, default 0; higher is more sensitive (§6.3) |
+| `max_open` | minutes, 0–10080 (7 days), default 0 (off): the watcher closes the place after it has been open this long (§5.4) |
+| `idle_close` | minutes, 0–10080, default 0 (off): the watcher closes the place after this much user input idle time (§5.4) | The device list is not a vault setting: it is
 in `keys.json` (§5.1, `docs/keys.example.json`).
 
 ## 5. Removal watcher
@@ -307,15 +319,58 @@ on Linux, installed by root optionally.
 - `keyer open` refuses if the watcher is not responding or no key is
   inserted. If the vault opened but watcher registration failed, it is closed
   immediately.
-- Registration passes the place root and `vault_id`. The watcher compares the
+- Registration passes the place root, `vault_id` and the timers (§5.4). The watcher compares the
   root with its own layout (after resolving links), the header `vault_id`
   and the OPEN state. Otherwise it refuses: the service and the session have
   different `XDG_DATA_HOME` or similar variables, and the watcher would not
   close this vault on key removal.
 
+### 5.4. Timers: max_open and idle_close
+
+- `keyer open` reads `max_open` and `idle_close` from the settings of the
+  vault it opened and passes them with the registration (minutes, no other
+  settings data). The registration also says whether this open mounted the
+  vault: then the watcher records its own time as the open time. A repeated
+  `keyer open` of a vault that is already open updates the timers and keeps
+  the open time. Registrations are dropped when everything closes.
+- Settings that cannot be read at open: the vault stays open (its settings
+  are edited inside it), a WARNING is printed, the timers are off until the
+  next open. Key removal and `keyer close` still close the vault. A missing
+  `settings.json` means no timers, without a WARNING.
+- The watcher checks the timers every 30 s: a timer fires up to 30 s late.
+- `max_open`: the place has been registered at least this long.
+- `idle_close`: the user input idle time and the time since the open are
+  both at least `idle_close`; input before the open does not count.
+- A due timer closes the place and every open place above its level
+  (§6.3), the same as `keyer close <place>`: the SSH agent and the screen
+  are not touched. A place already closed by `keyer close` is not closed
+  again and causes no cascade. A close that is not confirmed keeps the
+  registration, and the next check closes again.
+- Idle time sources, no cgo, absolute tool paths:
+
+  | OS | Source | Unit |
+  |---|---|---|
+  | Linux | `gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path /org/gnome/Mutter/IdleMonitor/Core --method org.gnome.Mutter.IdleMonitor.GetIdletime`, reply `(uint64 N,)` | milliseconds |
+  | macOS | `ioreg -r -d 1 -c IOHIDSystem`, property `HIDIdleTime` | nanoseconds |
+  | Windows | `GetLastInputInfo` (user32) against `GetTickCount` (kernel32), 32-bit difference across the 49.7-day wrap | milliseconds |
+
+  Linux without GNOME (no Mutter on the session bus) has no idle time. logind
+  `IdleSinceHint` is not used: it follows `IdleHint`, which the session sets
+  after the desktop idle delay, not on every input.
+- No idle time (tool missing, call failed, output not parsed): `idle_close`
+  does nothing. The watcher prints `WARNING: <place>: user idle time
+  unavailable, idle_close is off` and journals `idle-unavailable` once per
+  registration; `max_open` still works.
+
 ## 6. Close
 
 ### 6.1. Order
+
+Places that close in one run (`keyer close all`, key removal, watcher start,
+a cascade) are processed in groups of one level, highest level first, ties
+by place name. Each group runs steps 1–4 for its places before the next group
+starts. Steps 5 and 6 run once at the end; with `lock_first` in the settings
+of any place in the plan the screen is locked once before the first group.
 
 | Step | Linux | macOS | Windows |
 |---|---|---|---|
@@ -334,12 +389,17 @@ on Linux, installed by root optionally.
   The screen lock always runs.
 - A vault that did not confirm close is in state FAILED; the watcher repeats
   the close (§5.3), `keyer run` refuses.
-- Timeouts: clients and services share a 15 s timeout (estimate), 5 s per
-  step. The vault gets its own 10 s for graceful close and holders, then 5 s
-  each for forced close and verification, even if the shared timeout or the
-  caller's deadline has expired. SSH and screen get 5 s each, also outside
-  the shared timeout. Upper bound of the sequence (`closer.MaxDuration`):
-  45 s for one vault, 65 s for two.
+- Timeouts: clients and services of one level group share a 15 s timeout
+  (estimate), 5 s per step. The vault gets its own 10 s for graceful close
+  and holders, then 5 s each for forced close and verification, even if the
+  shared timeout or the caller's deadline has expired. SSH and screen get
+  5 s each, also outside the shared timeout. Upper bound of the sequence
+  (`closer.MaxDuration`): 15 s per level group, 20 s per vault, 10 s for SSH
+  and screen — one level: 45 s for one vault, 65 s for two, 85 s for three;
+  three levels with one vault each: 115 s. WARNING: the watcher bounds one
+  close at 120 s (§5.3); beyond it the client and service steps of the
+  remaining groups are cut short, their vaults still get their own timeouts
+  and holders are terminated.
 - A closed vault also goes through the backend close: the empty mount point
   gets mode 0500 if an interrupted open left 0700. `keyer status` and
   `keyer check` print a WARNING when a closed mount point has another mode.
@@ -348,6 +408,22 @@ on Linux, installed by root optionally.
   absolute, from platform defaults; tests substitute their own.
 - The GNOME keyring (Secret Service) stays unlocked; locking it is a separate
   step after verification.
+
+### 6.3. Sensitivity levels
+
+- `level` in the settings, 0–9, default 0. The level is a property of the
+  place, read from its settings at close time.
+- Close order: §6.1, higher levels first. An open vault whose level is
+  unknown (state FAILED, settings not read) ranks above level 9 and closes
+  first. A closed vault ranks last: it only goes through the backend close.
+- Cascade: `keyer close <place>` and a timer of a place (§5.4) also close
+  every open place with a strictly higher level, higher first. A place of
+  unknown level is in every cascade. When the level of the place itself
+  cannot be read (vault closed, settings not read), it counts as 0: more
+  places close, not fewer. Places of the same level are not closed.
+- Every place added by a cascade is journaled as `close-cascade` with the
+  place name and the detail `cascade from <place>; <reason>`. Levels are
+  settings data and are not journaled (§7).
 
 ## 7. Journal
 
@@ -358,13 +434,15 @@ on Linux, installed by root optionally.
   `fido2-assert` or `webauthn.dll` is called. If the write fails, the vault is
   not opened.
 - Fields: time with time zone, event (`open-request`, `open-ok`, `open-fail`,
-  `close-start`, `close-step`, `close-done`, `key-removed`, `watch-start`,
-  `watchdog`), place, slot label, first 8 characters of SHA-256 of the
+  `close-start`, `close-step`, `close-done`, `close-cascade`, `close-timer`
+  (detail `max-open` or `idle-close`), `idle-unavailable`, `key-removed`,
+  `watch-start`, `watchdog`), place, slot label, first 8 characters of SHA-256 of the
   credential ID, pid, result, `prev` — SHA-256 of the previous line.
 - The journal contains no secrets, salts, hmac-secret output or paths inside
-  the vault. It contains no settings data either: a service is `service-N`, a
-  stop error is an exit code without stderr, `ControlPath` directories are
-  indices.
+  the vault. It contains no settings data either: a service is `service-N`
+  (numbered through the whole close plan), a stop error is an exit code
+  without stderr, `ControlPath` directories are indices; levels and timer
+  values are not recorded, places appear by name.
 - WARNING: the journal is stored unencrypted and reveals the work schedule —
   the time of every open, close and key removal, place names and slot labels.
 - The hash chain reveals retroactive edits but does not prevent them.
@@ -440,7 +518,7 @@ the core interfaces and are selected by file name suffix.
 | `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
 | `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
 | `internal/vault` | `vault.go` (`Vault`, `State`, `.keyer-id` check), `vaulttest/fake.go` | `gocryptfs_linux.go`, `mount_linux.go` | `sparsebundle_darwin.go`, `mount_darwin.go` | `cppcryptfs_windows.go`, `mount_windows.go` |
-| `internal/watch` | `watch.go` (loop, watchdog, `Presence`) | `presence_linux.go`, `notify_linux.go` | `presence_darwin.go` | `presence_windows.go` |
+| `internal/watch` | `watch.go` (loop, watchdog, timers, `Presence`), `idle.go` (`IdleSource`, gdbus and ioreg sources, parsers) | `presence_linux.go`, `notify_linux.go` | `presence_darwin.go` | `presence_windows.go`, `idle_windows.go` |
 | `internal/closer` | `close.go` (order, timeouts), `ssh.go`, interfaces `Procs`, `Locker` | `procs_linux.go`, `lock_linux.go` | `procs_darwin.go`, `lock_darwin.go` | `procs_windows.go`, `lock_windows.go`, `rm_windows.go` |
 | `internal/journal` | `journal.go` | — | — | — |
 | `internal/config` | `settings.go`, `paths.go` (interface) | `paths_linux.go` | `paths_darwin.go` | `paths_windows.go` |
@@ -460,6 +538,7 @@ the core interfaces and are selected by file name suffix.
 | Device list | default list for an empty `keys.json`; custom list with another vendor in the watcher, the key backends and `keyer check`; invalid entries refused | development machine |
 | FAILED counts as LOCKED | fake `Presence` that fails and hangs: close is called; a failed journal write means no open | development machine |
 | Close | `sleep` processes from a temp directory; fake `ssh`, `ssh-add`, `loginctl`, `fusermount3` log their calls to a file | development machine |
+| Levels and timers | settings bounds; level groups in order; cascade selection; `max_open` and `idle_close` with a fake clock and a fake idle source; idle output parsers for all three OSes | development machine |
 | gocryptfs | test with the `integration` tag, skipped without `gocryptfs` | after installing the package |
 | Vulnerabilities | `govulncheck ./...` | development machine |
 | Key, macOS, Windows | §11, `docs/manual-checks.md` | manual |

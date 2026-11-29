@@ -157,6 +157,46 @@ deviation is recorded together with the command output. Key labels below are
    Expected: the PID is in the list; otherwise add it to `devices` in
    keys.json (`docs/keys.example.json`) and to the udev rule.
 
+### 1.7. Levels, cascade and timers
+
+Places `test` and `test-high`, both with the fake client, both keys
+inserted. The steps below close single places: the screen is not locked and
+the SSH agent is not cleared.
+
+1. `keyer init test-high key-1`; settings of `test`: `"level": 1`; of
+   `test-high`: `"level": 5`. Open both.
+   Expected: `keyer status` shows both open.
+2. `keyer close test`.
+   Expected: both vaults closed; the terminal prints `ok: closing test-high
+   too: level above test`; the journal has `close-cascade` with place
+   `test-high` and detail `cascade from test; keyer close test`, then
+   `close-start`, the `vault` step of `test-high` before the one of `test`.
+   No level value appears in the journal.
+3. Open both, `keyer close test-high`.
+   Expected: only `test-high` closes, no `close-cascade`.
+4. Open both, `keyer close all`.
+   Expected: the vault step of `test-high` precedes the one of `test`; the
+   screen is locked once at the end.
+5. Settings of `test`: `"max_open": 2`; `keyer close test`, `keyer open
+   test` (the timers are read at open), wait 3 minutes.
+   Expected: within 2–2.5 minutes `test` closes; the journal has
+   `close-timer` with detail `max-open`; the screen is not locked.
+6. Settings of `test`: `"max_open": 0, "idle_close": 2`; reopen, then do
+   not touch the keyboard or mouse for 3 minutes.
+   Expected: `test` closes within 2–2.5 minutes of idle time; `close-timer`
+   with detail `idle-close`. Repeat while typing in a terminal: the place
+   stays open. The idle source answers by hand:
+   `gdbus call --session --dest org.gnome.Mutter.IdleMonitor --object-path
+   /org/gnome/Mutter/IdleMonitor/Core --method
+   org.gnome.Mutter.IdleMonitor.GetIdletime` prints `(uint64 N,)`.
+7. The same from the service: `journalctl --user -u keyer-watch` shows no
+   `idle time unavailable` WARNING (the service sees the session bus).
+8. Outside GNOME (or with `gdbus` absent): reopen `test` with
+   `idle_close`.
+   Expected: one `WARNING: test: user idle time unavailable` line in the
+   service log and one `idle-unavailable` journal entry per open; `max_open`
+   still closes the place.
+
 ## 2. macOS
 
 ### 2.1. Setup
@@ -201,6 +241,18 @@ deviation is recorded together with the command output. Key labels below are
    -E 'idVendor|idProduct'`.
    Expected: idVendor 4176 (0x1050), idProduct in the default list.
 
+### 2.4. Levels and timers
+
+1. Steps 1–5 of §1.7 with the sparsebundle vaults.
+   Expected: as in §1.7.
+2. `ioreg -r -d 1 -c IOHIDSystem | grep HIDIdleTime`.
+   Expected: one line `"HIDIdleTime" = N`, N in nanoseconds, growing while
+   the keyboard and mouse are untouched.
+3. Settings of `test`: `"idle_close": 2`; reopen, stay idle 3 minutes, from
+   the launchd agent.
+   Expected: `test` closes within 2–2.5 minutes; `close-timer` with detail
+   `idle-close`; no `idle-unavailable` entry.
+
 ## 3. Windows
 
 ### 3.1. Setup (administrator, once)
@@ -243,6 +295,16 @@ deviation is recorded together with the command output. Key labels below are
    workstation is locked.
 5. End the watcher process in Task Manager.
    Expected: cppcryptfs exits with it, volumes are unmounted.
+
+### 3.4. Levels and timers
+
+1. Steps 1–5 of §1.7 with the cppcryptfs vaults.
+   Expected: as in §1.7.
+2. Settings of `test`: `"idle_close": 2`; reopen, stay idle 3 minutes with
+   the watcher started by the scheduled task (user session).
+   Expected: `test` closes within 2–2.5 minutes; `close-timer` with detail
+   `idle-close`; no `idle-unavailable` entry. A watcher started outside the
+   user session (service account) would see no input: record the result.
 
 ## 4. Result
 

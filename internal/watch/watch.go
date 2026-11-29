@@ -123,7 +123,8 @@ type Watcher struct {
 	PollTimeout time.Duration // single poll timeout, 2 s
 	// CloseTimeout bounds one close, 120 s. The close sequence gives each
 	// vault its own timeout (closer.MaxDuration: 45 s for one vault, 65 s
-	// for two), so the bound exceeds its estimate for three vaults. For this
+	// for two in one level, 115 s for three levels with one vault each), so
+	// the bound exceeds its estimate for three vaults. For this
 	// time the internal watchdog is extended and WATCHDOG=1 heartbeats are sent.
 	CloseTimeout time.Duration
 	// TimerInterval is the max_open and idle_close check, 30 s: a timer

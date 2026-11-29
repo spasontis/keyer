@@ -25,5 +25,8 @@
     }
   ],
   "ssh": {"control_dir": "/home/example/.ssh/cm"},
-  "lock_first": false
+  "lock_first": false,
+  "level": 2,
+  "max_open": 480,
+  "idle_close": 30
 }

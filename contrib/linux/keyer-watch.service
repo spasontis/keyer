@@ -32,7 +32,8 @@ RestartSec=1
 #   come from a separate goroutine for no longer than CloseTimeout (120 s)
 #   plus 5 s, so WatchdogSec does not kill the service mid close sequence;
 #   the close sequence takes no longer than closer.MaxDuration: 45 s for one
-#   vault, 65 s for two, 85 s for three;
+#   vault, 65 s for two, 85 s for three in one level, 115 s for three
+#   levels with one vault each;
 #   TimeoutStopSec covers both the close on stop and ExecStopPost.
 WatchdogSec=10
 TimeoutStartSec=30

@@ -38,9 +38,13 @@ the built-in default list covers Yubico FIDO devices only.
 - `keyer open <place> [--pin|--phrase]` — open a vault by touch; fallbacks are
   the PIN typed into the libfido2 tool or the recovery phrase.
 - `keyer close [all|<place>]` — stop clients and services, close the vault,
-  drop SSH sessions and agent keys, lock the screen.
+  drop SSH sessions and agent keys, lock the screen. Places close by
+  sensitivity level (`level` in the settings), highest first; closing one
+  place also closes the open places with a higher level.
 - `keyer run <client>` — start a client after checking the vault label.
-- `keyer watch` — key removal watcher (user service).
+- `keyer watch` — key removal watcher (user service); also closes a place
+  after `max_open` minutes open or `idle_close` minutes of user input idle
+  time from its settings.
 - `keyer status` — vault and watcher state.
 
 Design, per-OS choices and the threat model: `docs/design.md`.
