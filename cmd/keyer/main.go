@@ -19,7 +19,7 @@ import (
 const usage = `keyer — key-bound session vaults
 
   keyer check [--no-touch] [--key <label>]   read-only checks, nothing written to the key
-  keyer key add <label>                      resident FIDO2 credential on the inserted key;
+  keyer key add <label> [--pin]              resident FIDO2 credential on the inserted key;
                                              refused if the key already holds one
   keyer init <place> [<key label>]           create a vault: key slot and recovery phrase
   keyer enroll <place> <key label> [--phrase]
@@ -118,10 +118,14 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 		}
 		return a.Check(ctx, app.CheckOptions{Touch: !b["--no-touch"], Key: v["--key"]})
 	case "key":
-		if len(rest) != 2 || rest[0] != "add" {
+		if len(rest) < 1 || rest[0] != "add" {
 			return errUsage
 		}
-		return a.KeyAdd(ctx, rest[1])
+		pos, b, _, err := flags(rest[1:], []string{"--pin"}, nil)
+		if err != nil || len(pos) != 1 {
+			return errUsage
+		}
+		return a.KeyAdd(ctx, pos[0], b["--pin"])
 	case "gpg":
 		return dispatchGPG(ctx, a, rest)
 	case "init":

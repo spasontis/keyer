@@ -42,7 +42,7 @@ func TestKeyAddResident(t *testing.T) {
 	e := newEnv(t)
 	ctx := ctxT(t)
 	e.p.auth.insert("dev1")
-	e.must(e.a.KeyAdd(ctx, "key-1"))
+	e.must(e.a.KeyAdd(ctx, "key-1", false))
 	if n := len(e.p.auth.rks["dev1"]); n != 1 {
 		t.Fatalf("resident credentials on dev1: %d", n)
 	}
@@ -52,7 +52,7 @@ func TestKeyAddResident(t *testing.T) {
 	if !ok || !k.Resident || len(k.UserID) != 16 || len(k.CredID) != 0 {
 		t.Fatalf("key list entry %+v", k)
 	}
-	err = e.a.KeyAdd(ctx, "key-again")
+	err = e.a.KeyAdd(ctx, "key-again", false)
 	if err == nil || !strings.Contains(err.Error(), "already holds a Keyer credential") {
 		t.Fatalf("second key add: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestKeyAddResident(t *testing.T) {
 	// Two keys inserted: refused before the probe.
 	e.p.auth.insert("dev1", "dev2")
 	calls := e.p.auth.calls
-	if err := e.a.KeyAdd(ctx, "key-2"); err == nil {
+	if err := e.a.KeyAdd(ctx, "key-2", false); err == nil {
 		t.Fatal("two keys inserted: accepted")
 	}
 	if e.p.auth.calls != calls {
@@ -101,14 +101,14 @@ func TestResidentWithoutKeyList(t *testing.T) {
 	}
 	// A key with a resident credential but no slot in this vault.
 	e.p.auth.insert("dev3")
-	e.must(e.a.KeyAdd(ctx, "stranger"))
+	e.must(e.a.KeyAdd(ctx, "stranger", false))
 	if err := e.a.Open(ctx, "sessions", OpenOptions{}); !errors.Is(err, fido.ErrNoCredentials) {
 		t.Fatalf("key without a slot: %v", err)
 	}
 	// A stranger key that answers first does not hide the enrolled one:
 	// dev0 sorts before dev1, the open is answered by dev1.
 	e.p.auth.insert("dev0")
-	e.must(e.a.KeyAdd(ctx, "first-stranger"))
+	e.must(e.a.KeyAdd(ctx, "first-stranger", false))
 	e.p.auth.insert("dev0", "dev1")
 	e.openClose("sessions")
 }
@@ -119,7 +119,7 @@ func TestInitResidentLabel(t *testing.T) {
 	e := newEnv(t)
 	ctx := ctxT(t)
 	e.p.auth.insert("dev1")
-	e.must(e.a.KeyAdd(ctx, "work"))
+	e.must(e.a.KeyAdd(ctx, "work", false))
 	e.must(e.a.Init(ctx, "a", ""))
 	if _, ok := e.header("a").Slot("work"); !ok {
 		t.Fatalf("slots %+v", e.header("a").Slots)
@@ -132,7 +132,7 @@ func TestInitResidentLabel(t *testing.T) {
 	}
 	// A label that keys.json gives another key is refused.
 	e.p.auth.insert("dev2")
-	e.must(e.a.KeyAdd(ctx, "other"))
+	e.must(e.a.KeyAdd(ctx, "other", false))
 	e.p.auth.insert("dev1")
 	if err := e.a.Init(ctx, "c", "other"); err == nil || !strings.Contains(err.Error(), "is not") {
 		t.Fatalf("label of another key: %v", err)
@@ -173,7 +173,7 @@ func TestLegacyKeyStillWorks(t *testing.T) {
 		t.Fatalf("slots %+v", e.header("sessions").Slots)
 	}
 	e.p.auth.insert("dev2")
-	e.must(e.a.KeyAdd(ctx, "new"))
+	e.must(e.a.KeyAdd(ctx, "new", false))
 	e.a.In = strings.NewReader(phrase + "\n")
 	e.must(e.a.SlotAdd(ctx, "sessions", "new", true))
 	e.startWatcher()

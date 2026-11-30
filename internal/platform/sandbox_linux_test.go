@@ -343,7 +343,7 @@ func TestLinuxSandboxClose(t *testing.T) {
 		}
 	}
 
-	must(a.KeyAdd(ctx, "key-1"))
+	must(a.KeyAdd(ctx, "key-1", false))
 	must(a.Init(ctx, "sessions", "key-1"))
 	phrase := phraseRe.FindString(out.String())
 	if phrase == "" {

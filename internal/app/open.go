@@ -98,6 +98,7 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 		m, slot, err = a.unwrapPhrase(j, name, h)
 	} else {
 		m, slot, err = a.unwrapFIDO(ctx, j, name, h, o.PIN)
+		err = pinHint(err, o.PIN, "keyer open "+name)
 	}
 	label := ""
 	if slot != nil {

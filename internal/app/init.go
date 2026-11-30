@@ -162,12 +162,18 @@ func (a *App) addKeySlot(ctx context.Context, j journal.Writer, name string, aut
 // inserted key. Before creating it, a probe assertion checks that the key
 // holds no Keyer credential yet: with credProtect=uv-required the key
 // reveals one only after user verification, so the probe costs a touch, but
-// it needs no PIN in Keyer (credential management would). A second
+// it needs no PIN in Keyer (credential management would). With pin the
+// probe asks for the PIN instead of the fingerprint. A second
 // credential is refused rather than created: the vaults and OpenPGP keys
 // derived from the first one would then depend on which one answers.
-func (a *App) KeyAdd(ctx context.Context, label string) error {
+func (a *App) KeyAdd(ctx context.Context, label string, pin bool) error {
 	if err := keyslot.ValidLabel(label); err != nil {
 		return err
+	}
+	if pin {
+		if f, ok := a.In.(*os.File); !ok || !a.isTerminal(f) {
+			return errors.New("--pin requires a terminal: the PIN is entered into the libfido2 tool")
+		}
 	}
 	l, err := a.layout()
 	if err != nil {
@@ -205,7 +211,7 @@ func (a *App) KeyAdd(ctx context.Context, label string) error {
 	}
 	a.say("Touch key: checking that it holds no Keyer credential yet")
 	// The probe is journaled as a check: it reads, it writes nothing to the key.
-	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, label, fido.PRFSalt(ProbeInput), false, nil)
+	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, label, fido.PRFSalt(ProbeInput), pin, nil)
 	switch {
 	case err == nil:
 		d.HMAC.Destroy()
@@ -217,7 +223,7 @@ func (a *App) KeyAdd(ctx context.Context, label string) error {
 	case errors.Is(err, fido.ErrManyCredentials):
 		return err
 	case !errors.Is(err, fido.ErrNoCredentials):
-		return fmt.Errorf("probe for an existing credential: %w", err)
+		return fmt.Errorf("probe for an existing credential: %w", pinHint(err, pin, "keyer key add "+label))
 	}
 	// A random user ID: a resident credential with the same rp_id and user
 	// ID replaces the earlier one, so a fixed ID would let a repeated key

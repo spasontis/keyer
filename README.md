@@ -28,9 +28,10 @@ the built-in default list covers Yubico FIDO devices only.
 - `keyer check` — read-only checks: FIDO tools, inserted key, vault backend,
   watcher, memory locking (RLIMIT_MEMLOCK), swap encryption and hibernation
   (Linux, macOS), password after display sleep (macOS), mount point modes.
-- `keyer key add <label>` — create the resident FIDO2 credential of Keyer on
+- `keyer key add <label> [--pin]` — create the resident FIDO2 credential of Keyer on
   the inserted key. Two touches: a probe that refuses a key which already
-  holds one, then the creation. One credential per key, made once; another
+  holds one, then the creation. `--pin` asks for the PIN instead of the
+  fingerprint in the probe; a failed fingerprint check prints that line. One credential per key, made once; another
   machine finds it on the key, `keys.json` only maps it to a label. Linux
   and macOS only.
 - `keyer init <place> [<label>]` — create a vault: master key, a slot for the

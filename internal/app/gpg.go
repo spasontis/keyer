@@ -98,9 +98,7 @@ func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GP
 	}
 	a.promptTouch(ctx, prompt)
 	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), o.PIN, nil)
-	if errors.Is(err, fido.ErrUVBlocked) {
-		err = fmt.Errorf("%w: keyer gpg ... --pin", err)
-	}
+	err = pinHint(err, o.PIN, "keyer gpg ...")
 	if err != nil {
 		return nil, "", err
 	}
