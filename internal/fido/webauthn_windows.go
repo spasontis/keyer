@@ -222,6 +222,10 @@ func (w *WebAuthn) Discover(ctx context.Context, req DiscoverRequest) (Discovere
 		buf.Destroy()
 		return Discovered{}, fmt.Errorf("%w: user ID is empty or longer than %d bytes", ErrProtocol, MaxUserID)
 	}
+	if req.Accept != nil && !req.Accept(uid) {
+		buf.Destroy()
+		return Discovered{}, ErrNotAccepted
+	}
 	return Discovered{UserID: uid, HMAC: buf}, nil
 }
 

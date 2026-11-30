@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spasontis/keyer/internal/vault"
 )
@@ -57,7 +58,7 @@ func TestCloseGPGBeforeUnmount(t *testing.T) {
 func TestCloseGPGFailure(t *testing.T) {
 	for name, conf := range map[string]string{"gpgconf fails": fk("gpgconf"), "no gpgconf": ""} {
 		tr := &trace{}
-		c, _ := newCloser(tr, newProcs(tr))
+		c, j := newCloser(tr, newProcs(tr))
 		c.Tools.GPGConf = conf
 		c.Runner = &fakeRunner{tr: tr, fail: map[string]bool{"gpgconf": true}}
 		v := openFake(t, tr, "keys")
@@ -75,11 +76,64 @@ func TestCloseGPGFailure(t *testing.T) {
 		if len(rep.Failed) != 0 {
 			t.Fatalf("%s: vault not closed", name)
 		}
+		// The journal lies outside the vault: the gpg step names the
+		// failure in fixed words, without the GnuPG home path.
+		var seen bool
+		for _, e := range j.Entries {
+			if e.Step != StepGPG {
+				continue
+			}
+			seen = true
+			if strings.Contains(e.Detail, home) || strings.Contains(e.Detail, v.MountPoint()) || !strings.Contains(e.Detail, "gpgconf") {
+				t.Fatalf("%s: journal detail %q", name, e.Detail)
+			}
+		}
+		if !seen {
+			t.Fatalf("%s: no gpg step in the journal", name)
+		}
 	}
 }
 
 func TestStopGPGRelative(t *testing.T) {
 	if err := StopGPG(context.Background(), &fakeRunner{tr: &trace{}}, fk("gpgconf"), "gpg"); err == nil {
 		t.Fatal("relative home accepted")
+	}
+}
+
+// hangRunner ignores the context and never returns: a gpgconf stuck on a
+// hung mount, as a system call the context does not interrupt.
+type hangRunner struct{ release chan struct{} }
+
+func (h hangRunner) Run(context.Context, []string) error {
+	<-h.release
+	return nil
+}
+
+// A GnuPG step that hangs is bounded by the step timeout: the error is
+// recorded and the sequence goes on to close the vault.
+func TestCloseGPGHangBounded(t *testing.T) {
+	tr := &trace{}
+	c, _ := newCloser(tr, newProcs(tr))
+	c.Tools.GPGConf = fk("gpgconf")
+	h := hangRunner{release: make(chan struct{})}
+	defer close(h.release)
+	c.Runner = h
+	c.StepTimeout = 50 * time.Millisecond
+	v := openFake(t, tr, "keys")
+	if err := os.MkdirAll(vault.GPGHome(v.MountPoint()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *Report, 1)
+	go func() { done <- c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{v}}}}) }()
+	select {
+	case rep := <-done:
+		if err := rep.Err(); err == nil || !strings.Contains(err.Error(), "gpg keys") {
+			t.Fatalf("hang not recorded: %v", err)
+		}
+		if tr.index("vault keys force=false") < 0 {
+			t.Fatalf("vault not closed after the hung step:\n%s", tr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("close blocked on the GnuPG step")
 	}
 }

@@ -91,10 +91,20 @@ func (f *fakeAuth) discover(req fido.DiscoverRequest) (fido.Discovered, error) {
 		case len(uids) > 1:
 			return fido.Discovered{}, fido.ErrManyCredentials
 		}
+		if req.Accept != nil && !req.Accept(uids[0]) {
+			continue
+		}
 		m := hmac.New(sha256.New, []byte("device "+dev))
 		m.Write(uids[0])
 		m.Write(req.Salt[:])
 		return fido.Discovered{UserID: append([]byte(nil), uids[0]...), HMAC: secret.Take(m.Sum(nil)), Device: fido.Device{Path: dev}}, nil
+	}
+	if req.Accept != nil {
+		for _, dev := range devs {
+			if len(f.rks[dev]) == 1 {
+				return fido.Discovered{}, fido.ErrNotAccepted
+			}
+		}
 	}
 	return fido.Discovered{}, fido.ErrNoCredentials
 }

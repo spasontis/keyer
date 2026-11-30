@@ -348,6 +348,10 @@ func (c *CLI) Discover(ctx context.Context, req DiscoverRequest) (Discovered, er
 	last := error(ErrNoDevice)
 	for _, d := range devs {
 		out, err := c.discoverOne(ctx, d, req)
+		if err == nil && req.Accept != nil && !req.Accept(out.UserID) {
+			out.HMAC.Destroy()
+			err = ErrNotAccepted
+		}
 		if err == nil {
 			return out, nil
 		}

@@ -175,7 +175,7 @@ func (a *App) checkTouch(ctx context.Context, j journal.Writer, auth fido.Authen
 // they are different credentials.
 func (a *App) checkResident(ctx context.Context, j journal.Writer, auth fido.Authenticator, keys *config.KeyList, t target) error {
 	a.say("Touch key")
-	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, t.label, fido.PRFSalt(CheckInput), false)
+	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, t.label, fido.PRFSalt(CheckInput), false, nil)
 	if err != nil {
 		if errors.Is(err, fido.ErrNoCredentials) && len(keys.Keys) > 0 {
 			err = fmt.Errorf("%w: for a key with a credential ID use --key <label>", err)

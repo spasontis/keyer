@@ -68,6 +68,11 @@ type DiscoverRequest struct {
 	Salt [32]byte
 	// PIN is the fallback path, as in AssertRequest.
 	PIN bool
+	// Accept, when set, picks the answer: a key whose user ID it rejects is
+	// skipped and the next inserted key is asked. Without it a second key
+	// inserted next to an enrolled one could answer first, and the open
+	// would fail although the enrolled key was there.
+	Accept func(userID []byte) bool
 }
 
 // Discovered is the response of a resident credential.
@@ -140,6 +145,9 @@ var (
 	// credential of the rp_id. Keyer keeps one per key: the hmac-secret of a
 	// second assertion is not relied on, and the user ID that tells them
 	// apart is chosen at random per credential.
+	// ErrNotAccepted means every key that answered was rejected by
+	// DiscoverRequest.Accept: none of them is enrolled for the request.
+	ErrNotAccepted     = errors.New("no inserted key is enrolled here")
 	ErrManyCredentials = errors.New("more than one Keyer credential on the key: remove the extra one with fido2-token -D -i")
 )
 
@@ -197,7 +205,7 @@ func ParseError(stderr []byte) error {
 
 // Fallback reports whether to try the next slot or device.
 func Fallback(err error) bool {
-	return errors.Is(err, ErrNoCredentials) || errors.Is(err, ErrNoDevice)
+	return errors.Is(err, ErrNoCredentials) || errors.Is(err, ErrNoDevice) || errors.Is(err, ErrNotAccepted)
 }
 
 // Unimplemented is an Authenticator stub for OSes without a backend.

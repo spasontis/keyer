@@ -75,7 +75,7 @@ func pickTarget(keys *config.KeyList, label string) target {
 
 // requestResident writes the request to the journal with fsync and only then
 // queries the key, as requestHMAC does.
-func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, salt [32]byte, pin bool) (fido.Discovered, error) {
+func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, salt [32]byte, pin bool, accept func([]byte) bool) (fido.Discovered, error) {
 	if label == "" {
 		label = ResidentSlot
 	}
@@ -84,7 +84,7 @@ func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name
 	}
 	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
 	defer cancel()
-	return auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin})
+	return auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin, Accept: accept})
 }
 
 // unwrapResident opens M with the one touch that all resident slots share:
@@ -95,7 +95,11 @@ func (a *App) unwrapResident(ctx context.Context, j journal.Writer, name string,
 	if len(rk) == 0 {
 		return nil, nil, fido.ErrNoCredentials
 	}
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, "", fido.PRFSalt(rk[0].PRFInput), pin)
+	enrolled := func(uid []byte) bool { _, ok := h.SlotByUserID(uid); return ok }
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, "", fido.PRFSalt(rk[0].PRFInput), pin, enrolled)
+	if errors.Is(err, fido.ErrNotAccepted) {
+		return nil, nil, errNotEnrolled
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -128,7 +132,7 @@ func (a *App) addResidentSlot(ctx context.Context, j journal.Writer, name string
 	} else {
 		a.say("Touch key")
 	}
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), false)
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), false, nil)
 	if errors.Is(err, fido.ErrNoCredentials) {
 		return nil, fmt.Errorf("%w: run keyer key add <label> with this key first", err)
 	}

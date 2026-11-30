@@ -97,7 +97,7 @@ func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GP
 		prompt = "OpenPGP key"
 	}
 	a.promptTouch(ctx, prompt)
-	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), o.PIN)
+	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), o.PIN, nil)
 	if errors.Is(err, fido.ErrUVBlocked) {
 		err = fmt.Errorf("%w: keyer gpg ... --pin", err)
 	}
@@ -159,7 +159,7 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 	}
 	defer closeJ()
 	fail := func(e error) error {
-		_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Result: journal.ResultError, Detail: e.Error()})
+		_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Result: journal.ResultError, Detail: closer.GPGDetail(e)})
 		return e
 	}
 	tools := a.P.Tools()
@@ -304,7 +304,7 @@ func (a *App) GPGClose(ctx context.Context, name string) error {
 	err = closer.StopGPG(ctx, a.P.Runner(), tools.GPGConf, vault.GPGHome(p.v.MountPoint()))
 	e := journal.Entry{Event: journal.GPGClose, Place: name, Result: journal.ResultOK}
 	if err != nil {
-		e.Result, e.Detail = journal.ResultError, err.Error()
+		e.Result, e.Detail = journal.ResultError, closer.GPGDetail(err)
 	}
 	_ = j.Write(e)
 	if err != nil {

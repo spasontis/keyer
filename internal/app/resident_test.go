@@ -105,6 +105,12 @@ func TestResidentWithoutKeyList(t *testing.T) {
 	if err := e.a.Open(ctx, "sessions", OpenOptions{}); !errors.Is(err, fido.ErrNoCredentials) {
 		t.Fatalf("key without a slot: %v", err)
 	}
+	// A stranger key that answers first does not hide the enrolled one:
+	// dev0 sorts before dev1, the open is answered by dev1.
+	e.p.auth.insert("dev0")
+	e.must(e.a.KeyAdd(ctx, "first-stranger"))
+	e.p.auth.insert("dev0", "dev1")
+	e.openClose("sessions")
 }
 
 // Init without a label takes the keys.json label of the user ID; without an
