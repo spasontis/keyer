@@ -80,7 +80,7 @@ func (a *App) SlotAdd(ctx context.Context, name, keyLabel string, phrase bool) e
 	if t.legacy != nil {
 		deadline := time.Now().Add(a.touchTimeout())
 		for {
-			slot, err = a.addKeySlot(ctx, j, name, auth, h, m, t.legacy)
+			slot, err = a.addKeySlot(ctx, j, name, auth, h, m, t.legacy, false)
 			if err == nil || !fido.Fallback(err) || time.Now().After(deadline) {
 				break
 			}

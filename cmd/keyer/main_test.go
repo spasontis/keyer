@@ -27,6 +27,7 @@ func TestDispatchUsage(t *testing.T) {
 		{"key", "add"},
 		{"key", "add", "a", "b"},
 		{"key", "add", "a", "--phrase"},
+		{"init", "a", "--phrase"},
 		{"check", "--key"},
 		{"watch", "extra"},
 		{"gpg"},

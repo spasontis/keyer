@@ -24,6 +24,12 @@ const PhraseLabel = "recovery"
 // inserted key, recovery phrase slot, container, vault label .keyer-id. The
 // phrase is printed once and only to a terminal.
 func (a *App) Init(ctx context.Context, name, keyLabel string) error {
+	return a.InitWith(ctx, name, keyLabel, false)
+}
+
+// InitWith is Init with --pin: the touch of the first slot asks for the PIN
+// instead of the fingerprint.
+func (a *App) InitWith(ctx context.Context, name, keyLabel string, pin bool) error {
 	if err := config.ValidPlace(name); err != nil {
 		return err
 	}
@@ -44,7 +50,13 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 	if err != nil {
 		return err
 	}
+	if pin {
+		if f, ok := a.In.(*os.File); !ok || !a.isTerminal(f) {
+			return errors.New("--pin requires a terminal: the PIN is entered into the libfido2 tool")
+		}
+	}
 	t := pickTarget(keys, keyLabel)
+	t.pin = pin
 	p, err := a.place(l, name, a.P.Backend())
 	if err != nil {
 		return err
@@ -69,7 +81,7 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 	defer m.Destroy()
 	slot, err := a.addTargetSlot(ctx, j, name, auth, h, m, keys, t)
 	if err != nil {
-		return err
+		return pinHint(err, pin, "keyer init "+name)
 	}
 	text, entropy, err := keyslot.NewPhrase()
 	if err != nil {
@@ -132,14 +144,14 @@ func slotTag(s *keyslot.Slot) string {
 // addTargetSlot adds the slot of a resident or a non-resident key.
 func (a *App) addTargetSlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, keys *config.KeyList, t target) (*keyslot.Slot, error) {
 	if t.legacy != nil {
-		return a.addKeySlot(ctx, j, name, auth, h, m, t.legacy)
+		return a.addKeySlot(ctx, j, name, auth, h, m, t.legacy, t.pin)
 	}
 	return a.addResidentSlot(ctx, j, name, auth, h, m, keys, t)
 }
 
 // addKeySlot requests the hmac-secret output of the new non-resident key
 // with a new PRF input and wraps M with it.
-func (a *App) addKeySlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, key *config.Key) (*keyslot.Slot, error) {
+func (a *App) addKeySlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, key *config.Key, pin bool) (*keyslot.Slot, error) {
 	if key.RPID != keyslot.RPID {
 		return nil, fmt.Errorf("key %q: rp_id %q, expected %q", key.Label, key.RPID, keyslot.RPID)
 	}
@@ -149,7 +161,7 @@ func (a *App) addKeySlot(ctx context.Context, j journal.Writer, name string, aut
 	}
 	a.say("Touch key \"%s\"", key.Label)
 	out, err := a.requestHMAC(ctx, j, journal.OpenRequest, name, auth, key.Label, fido.AssertRequest{
-		RPID: key.RPID, CredID: key.CredID, Salt: fido.PRFSalt(in),
+		RPID: key.RPID, CredID: key.CredID, Salt: fido.PRFSalt(in), PIN: pin,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("key %q: %w", key.Label, err)

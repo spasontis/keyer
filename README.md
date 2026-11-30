@@ -34,7 +34,7 @@ the built-in default list covers Yubico FIDO devices only.
   fingerprint in the probe; a failed fingerprint check prints that line. One credential per key, made once; another
   machine finds it on the key, `keys.json` only maps it to a label. Linux
   and macOS only.
-- `keyer init <place> [<label>]` — create a vault: master key, a slot for the
+- `keyer init <place> [<label>] [--pin]` — create a vault: master key, a slot for the
   inserted key (touch), recovery phrase, container.
 - `keyer slot add|remove <place> <label>` — add or remove a key slot. For a
   second key: touch the enrolled key (or give `--phrase`), then leave only

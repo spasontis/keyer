@@ -44,6 +44,8 @@ type target struct {
 	// userID is the user ID that keys.json gives the label; the inserted key
 	// must answer with it.
 	userID []byte
+	// pin asks for the PIN instead of the fingerprint.
+	pin bool
 }
 
 // pickTarget chooses between a credential ID from keys.json and the
@@ -132,7 +134,7 @@ func (a *App) addResidentSlot(ctx context.Context, j journal.Writer, name string
 	} else {
 		a.say("Touch key")
 	}
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), false, nil)
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), t.pin, nil)
 	if errors.Is(err, fido.ErrNoCredentials) {
 		return nil, fmt.Errorf("%w: run keyer key add <label> with this key first", err)
 	}
