@@ -59,22 +59,30 @@ deviation is recorded together with the command output. Key labels below are
 ### 1.2. Key and touch
 
 1. Only `key-1` inserted: `keyer key add key-1`.
-   Expected: a touch prompt, then fingerprint or PIN; an entry in
-   `~/.config/keyer/keys.json`, `key-add` in the journal.
+   Expected: two touch prompts, each with the fingerprint (or the PIN typed
+   into `fido2-cred` for the second): the probe, then the creation. An entry
+   with `"resident": true` and a `user_id` in `~/.config/keyer/keys.json`;
+   `check-request` (the probe) and `key-add` in the journal.
 2. Both keys inserted: `keyer key add key-2`.
-   Expected: refusal "more than one key inserted: leave one". Then leave only
-   `key-2` and repeat. Expected: a second entry in `keys.json`.
-3. `keyer check --key key-1` with a touch.
+   Expected: refusal "more than one key inserted: leave one", no touch. Then
+   leave only `key-2` and repeat. Expected: a second entry in `keys.json`.
+3. Only `key-1` inserted again: `keyer key add again`.
+   Expected: one touch (the probe), then the refusal "the key already holds
+   a Keyer credential (user <tag>, "key-1" in the key list): nothing
+   created"; `keys.json` unchanged. With the PIN:
+   `fido2-token -L -r -i <device>` (typed into the tool) lists one
+   credential for `keyer:`.
+4. `keyer check --key key-1` with a touch.
    Expected: all items OK except "watcher" (not started yet); the first 12
    characters of the output digest are printed. Record the digest: it must
    match on macOS and Windows.
-4. Device list: `keyer check --no-touch` without `devices` in `keys.json`.
+5. Device list: `keyer check --no-touch` without `devices` in `keys.json`.
    Expected: "OK      device list: built-in default, USB IDs 5". With a key
    from another vendor: add its `vendor` and `product` from `lsusb` to
    `devices` (`docs/keys.example.json`); `keyer check --no-touch` then prints
    "device list: keys.json", "FIDO2 key" finds the key, and removing it
    closes the vault as in 1.4.
-4. The same without a touch (wait for the timeout).
+6. The same without a touch (wait for the timeout).
    Expected: ERROR for the assertion on timeout; `check-request` and
    `check-result` with result `error` in the journal.
 
@@ -104,8 +112,11 @@ deviation is recorded together with the command output. Key labels below are
    Expected: the recovery phrase is printed (write it on paper); directories
    `~/.local/share/keyer/test/cipher` and `mnt` (mode 0500).
 2. Both keys inserted: `keyer slot add test key-2` (touch `key-1` to unwrap,
-   then `key-2`).
-   Expected: `keyer.json` has two key slots and a phrase slot.
+   then remove `key-1` and touch `key-2`).
+   Expected: after the first touch "Leave only key "key-2" inserted"; the
+   second touch only after `key-1` is out. `keyer.json` has two slots of
+   kind `fido2-rk` with different `user_id` and the same `prf_input`, and a
+   phrase slot.
 3. Write the settings `mnt/.keyer/settings.json` with the fake client, then
    `keyer open test` (touch) and `keyer run <client>`.
    Expected: a `fuse.gocryptfs` line with mount point `mnt` in
@@ -218,6 +229,38 @@ the SSH agent is not cleared.
 5. Without libnotify-bin (`notify-send` absent): the entry still opens after
    the touch, no notification, the key LED blinks.
 
+### 1.9. Resident credential without keys.json and the OpenPGP key
+
+1. Move `~/.config/keyer/keys.json` away; `keyer open test` with `key-1`,
+   then with `key-2`.
+   Expected: both open with one touch each; `open-ok` with the slot label
+   from the header.
+2. `keyer gpg public > key-1.asc` with `key-1`, then the same with `key-2`
+   into `key-2.asc`; `keyer gpg public --phrase > phrase.asc` with the
+   recovery phrase.
+   Expected: one touch each; three different fingerprints on stderr.
+   Repeated, the files are byte for byte the same. Record the three
+   fingerprints: they must match on macOS (§2.6).
+3. `cat key-1.asc key-2.asc phrase.asc >
+   ~/.local/share/keyer/test/mnt/.keyer/gpg-recipients.asc` with `test`
+   open, then `export GNUPGHOME=$(keyer gpg open test)` (touch `key-1`).
+   Expected: the path ends in `mnt/.keyer/gpg`; `gpg --list-secret-keys`
+   shows the fingerprint of `key-1`, `gpg --list-keys` all three; `gpg
+   --export-secret-keys` works without a prompt (the key is unprotected
+   inside the vault, §12.3).
+4. `echo x | gpg -e --trust-model always -R <fingerprint of key-2> | gpg -d`
+   with `GNUPGHOME` from step 3.
+   Expected: decryption fails ("No secret key"): only the inserted key is in
+   the agent. With the recipient of `key-1`: `x`.
+5. Remove the key.
+   Expected: `close-step` `gpg` with result `ok` before `vault` in the
+   journal; no `gpg-agent --homedir …/mnt/.keyer/gpg` process (`pgrep -af
+   gpg-agent`); after the next open the directory `mnt/.keyer/gpg` does not
+   exist.
+6. `keyer gpg open test` with a recipients file that lacks the inserted
+   key.
+   Expected: refusal "the derived key … is not in …", no `gpg` directory.
+
 ## 2. macOS
 
 ### 2.1. Setup
@@ -235,8 +278,10 @@ the SSH agent is not cleared.
 
 ### 2.2. Key and vault
 
-1. `keyer key add key-1`, `keyer check --key key-1`.
-   Expected: the digest matches Linux (step 1.2.3).
+1. `keyer check --key key-1` with the credential made on Linux and without
+   `keys.json` on the Mac.
+   Expected: the digest matches Linux (step 1.2.4): the resident credential
+   is found on the key.
 2. `keyer init test key-1`.
    Expected: `~/Library/Application Support/keyer/test/cipher.sparsebundle`;
    `hdiutil info` does not list it; the vault password is not in Keychain
@@ -286,6 +331,19 @@ the SSH agent is not cleared.
 3. Steps 3 and 4 of §1.8.
    Expected: as in §1.8.
 
+### 2.6. OpenPGP key
+
+1. `brew install gnupg`; steps 2–6 of §1.9 with
+   `~/Library/Application Support/keyer/test/mnt/.keyer/gpg-recipients.asc`.
+   Expected: the three fingerprints match those recorded on Linux; the
+   GnuPG home is `…/keyer/test/mnt/.keyer/gpg`, and with a longer place name
+   `keyer gpg open` refuses with "agent socket path" instead of starting an
+   agent that fails.
+2. With `GNUPGHOME` from `keyer gpg open`: push to a repository with a
+   `gcrypt::` remote whose `gcrypt.participants` are the three fingerprints,
+   then clone it on Linux with the phrase key (`keyer gpg open … --phrase`).
+   Expected: the clone decrypts; `git log` matches.
+
 ## 3. Windows
 
 ### 3.1. Setup (administrator, once)
@@ -299,14 +357,18 @@ the SSH agent is not cleared.
 
 ### 3.2. Key
 
-1. Credentials are not created on Windows: copy `keys.json` from Linux or
+1. Credentials are not created on Windows. A resident credential needs no
+   `keys.json`; for a credential with an ID, copy `keys.json` from Linux or
    macOS to `%LOCALAPPDATA%\keyer\`.
-2. `keyer check --key key-1`.
+2. `keyer check` (resident credential, empty allow list).
+   Expected: the Windows Hello dialog; the digest matches Linux step 1.2.4.
+   Record whether the dialog shows an account choice.
+3. `keyer check --key key-1` (credential with an ID).
    Expected: the Windows Hello dialog asks for a touch and fingerprint or
    PIN; the digest matches Linux. On mismatch, record the API version
    (`WebAuthNGetApiVersionNumber`) and the output: raw-salt flag handling may
    differ (`docs/design.md`, §11, item 1).
-3. Both keys in the key list, only `key-2` inserted: `keyer open test`.
+4. Both keys in the key list, only `key-2` inserted: `keyer open test`.
    Expected: the system dialog appears for each slot in turn (known
    limitation: Windows does not distinguish a cancel from a foreign key).
 

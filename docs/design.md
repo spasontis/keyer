@@ -23,7 +23,9 @@ process can replace the watcher or read memory.
 | Watcher | Linux — netlink uevent and sysfs polling; macOS — `ioreg` polling; Windows — `CM_Register_Notification` and SetupAPI polling. Watchdog in the process and in the OS service manager |
 | Close | Clients → services → vault for each sensitivity level, highest first → SSH → screen; a failed step does not stop the following ones |
 | Journal | JSON lines outside the vault, written with `fsync` before the key is queried, SHA-256 hash chain, no secrets |
-| Dependencies | Only `golang.org/x/sys` and `golang.org/x/term` |
+| Credential | One resident credential per hardware key, made once by `keyer key add`; a machine needs no file to use it (§2.3) |
+| OpenPGP key | Derived from the hmac-secret output or the recovery phrase, never stored; given to a gpg-agent inside an open vault and stopped by the close sequence (§13) |
+| Dependencies | `golang.org/x/sys` and `golang.org/x/term`; `github.com/ProtonMail/go-crypto` v1.5.2 (with `cloudflare/circl` v1.6.3 and `golang.org/x/crypto` v0.41.0) for the OpenPGP key only. Go 1.23 or newer |
 
 ## 2. Obtaining hmac-secret
 
@@ -55,14 +57,36 @@ process can replace the watcher or read memory.
 
 ### 2.3. Credential on the key
 
-- One non-resident credential per hardware key: `hmac-secret`,
-  `credProtect=uv-required`, RP ID `keyer:`. Created with
-  `fido2-cred -M -h -c 3` on Linux or macOS. Windows does not create
-  credentials: `webauthn.dll` ignores hmac-secret without a resident key
+- One resident (discoverable) credential per hardware key: `hmac-secret`,
+  `credProtect=uv-required`, RP ID `keyer:`, user name `keyer`, user ID —
+  16 random bytes. Created once with `fido2-cred -M -h -r -v -c 3` on Linux or
+  macOS (`keyer key add`). Windows does not create credentials, but reads
+  them: `webauthn.dll` returns hmac-secret only for a resident credential
   (libfido2 `winhello.c:446`).
-- The credential ID is not a secret: it is useless without the key itself.
-  The key list (`keys.json`: label, RP ID, credential ID, device list) is
-  copied to other machines as a file. Example: `docs/keys.example.json`.
+- The credential lives on the key: `fido2-assert -G -r` finds it by RP ID
+  without a credential ID, so a new machine needs neither `keys.json` nor
+  any registration. The response names the credential by its user ID (the
+  fifth of six output lines per assertion; `-r` prints no credential ID), and
+  vault slots are matched by user ID (§4.1).
+- WARNING: a resident credential with the same RP ID and user ID replaces the
+  earlier one on the key, and with it every vault slot and OpenPGP key
+  derived from it, except through the phrase. `fido2-cred` has no exclude
+  list. So the user ID is random, never fixed, and `keyer key add` first
+  runs a probe assertion (`fido2-assert -G -r -h` with UV and a probe salt,
+  output discarded): any answer refuses the command. With
+  `credProtect=uv-required` the key reveals the credential only after user
+  verification, so the probe costs a touch; credential management would
+  need the PIN inside Keyer, which Keyer never takes.
+- One Keyer credential per key: an assertion with more than one answer for
+  `keyer:` is refused (`ErrManyCredentials`) rather than resolved. The
+  hmac-secret output of a second assertion (`getNextAssertion`) is not
+  relied on, and which credential comes first is up to the key.
+- `keys.json` is optional. An entry `{"label", "rp_id", "resident": true,
+  "user_id"}` maps the user ID to a label for messages and for `init` and
+  `check` without a label. Entries with a `cred_id` are earlier
+  non-resident credentials (`-M -h -c 3` without `-r`); their slots keep
+  working, and a label that names one selects the earlier path. Example:
+  `docs/keys.example.json`.
 - The hmac-secret output depends on UV: the key returns different values for
   `uv=true` and `uv=false`. Keyer always requires UV (`-t uv=true -t up=true`;
   on Windows `WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED`).
@@ -70,12 +94,18 @@ process can replace the watcher or read memory.
   `keyer open --pin` runs `fido2-assert -v`, and the PIN is typed into the
   terminal directly to that tool. On Windows the system dialog asks for the
   PIN.
+- Several keys inserted: devices are asked in turn. Without credential IDs an
+  enrolled key cannot be skipped without its touch, so `keyer slot add` asks
+  to leave only the new key inserted after the first touch.
 
 ### 2.4. Verification
 
 - Automated: the tool backend is tested with a fake `fido2-assert` in the
   test directory (output — HMAC of the salt with a test key); parsing of
-  libfido2 output and errors (`FIDO_ERR_*`) is tested with a case table.
+  libfido2 output and errors (`FIDO_ERR_*`) is tested with a case table. The
+  resident path: `-r` in the arguments, three input lines without a
+  credential ID, six output lines with a 32-byte user ID, two assertions
+  refused, an empty user ID refused.
 - `webauthn_windows.go` passes `GOOS=windows go vet` and the build; the call
   itself is tested manually on Windows.
 - Compatibility: the output for one key and one salt is identical on Linux,
@@ -188,6 +218,16 @@ Places are opened when a program needs them, not all up front.
    - Salt sent to the key: `salt = SHA-256("WebAuthn PRF" ‖ 0x00 ‖ prf_input)`.
    - Output: `H = hmac-secret(cred_id, salt)`, 32 bytes.
    - `KEK = HKDF-SHA256(IKM=H, salt=vault_id, info="keyer/kek/v1" ‖ slot_id)`.
+   - Resident slot (kind `fido2-rk`): `user_id` instead of `cred_id`, and one
+     `prf_input` shared by all resident slots of the vault (32 random bytes,
+     made with the first one; `Validate` refuses a header where they
+     differ). The salt goes to the key before it is known which key answers,
+     so one touch serves every resident slot: the user ID in the response
+     picks the slot, AES-GCM confirms it. `H = hmac-secret(resident
+     credential, salt)`; KEK as above — the kind in the AAD and the slot ID
+     in the KEK keep it apart from a `fido2` slot.
+   - Open tries the resident slots first (one touch), then the `fido2`
+     slots one by one, as before.
 3. Recovery phrase slot: the phrase is 128 random bits plus 12 check bits,
    7 groups of 4 Crockford Base32 characters, generated by Keyer, not chosen
    by a person.
@@ -229,12 +269,24 @@ Only `keyer.json` is stored unencrypted:
     {"id": "hex8", "kind": "fido2", "label": "key-1", "rp_id": "keyer:",
      "cred_id": "base64", "prf_input": "base64",
      "nonce": "base64", "wrapped": "base64"},
+    {"id": "hex8", "kind": "fido2-rk", "label": "key-2", "rp_id": "keyer:",
+     "user_id": "base64", "prf_input": "base64",
+     "nonce": "base64", "wrapped": "base64"},
     {"id": "hex8", "kind": "phrase", "label": "recovery",
      "nonce": "base64", "wrapped": "base64"}
   ],
   "mac": "base64"
 }
 ```
+
+`format` stays 1 with the `fido2-rk` kind: the format is part of every slot
+AAD, so raising it would make every existing slot, the phrase slot among
+them, impossible to unwrap. A header written before resident slots existed
+opens unchanged (`internal/keyslot/testdata/header-format1.json`, written by
+commit b838950). WARNING: a Keyer binary older than resident slots refuses a
+header with a `fido2-rk` slot ("unknown field user_id") — a refusal, not a
+wrong open; the copies in `tools/` are updated together with the first
+resident slot.
 
 Next to it, on the unencrypted part of a removable medium: `tools/` (Keyer for
 three OSes), `SHA256SUMS` signed with `ssh-keygen -Y sign` using a FIDO key,
@@ -246,7 +298,8 @@ Unencrypted on the machine, besides `keyer.json`:
 - `cipher/` with `gocryptfs.conf` (on macOS — `cipher.sparsebundle`): the
   number of files and directories, their sizes rounded to the block and
   modification times are visible;
-- `keys.json` — key labels, `cred_id`, the device list (USB IDs);
+- `keys.json` (optional) — key labels, `cred_id` or `user_id`, the device
+  list (USB IDs);
 - the journal (§7): time of every open, close and key removal, slot labels,
   place names, the first 8 characters of SHA-256 of `cred_id`, results of
   close steps. Service names from the settings and the output of their stop
@@ -409,6 +462,7 @@ of any place in the plan the screen is locked once before the first group.
 | 1. Clients from the settings | processes of the current uid by `/proc/<pid>/exe`; signal through pidfd; SIGTERM, SIGKILL after 3 s | sysctl `kern.proc.uid` and `kern.procargs2`; SIGTERM, SIGKILL after 3 s | `CreateToolhelp32Snapshot`, `QueryFullProcessImageName`; `WM_CLOSE` to the process windows, `TerminateProcess` after 3 s |
 | 2. Services (local servers that keep files in the vault) | stop command from the settings (argument array, no shell), then as step 1 | same | same |
 | 3. Vault holders | `/proc/*/fd`, `/proc/*/cwd` of the current uid inside the mount point | `lsof -t +f -- <mount point>` | Restart Manager, `RmGetList` |
+| 4a. GnuPG (an open vault with `.keyer/gpg`) | `gpgconf --homedir <mnt>/.keyer/gpg --kill all`, then the directory is removed | same | — (no GnuPG step) |
 | 4. Vault | `fusermount3 -u`; if busy, step 3 and retry; then `-uz` | `hdiutil detach`; then `-force` | `cppcryptfsctl -u`; then `-f` |
 | 5. SSH | `ssh -O exit -S <socket> x` for every socket in the `ControlPath` directory; `ssh-add -D` | same | OpenSSH for Windows has no `ControlMaster`; `ssh-add -D` |
 | 6. Screen | `loginctl lock-session <session>` for the graphical session of the uid, wait for `LockedHint=yes`; fallback — D-Bus `org.freedesktop.ScreenSaver.Lock` | `pmset displaysleepnow`, then `sysadminctl -screenLock status`: password after sleep disabled or delayed is a step error | `LockWorkStation` from the user session |
@@ -436,8 +490,15 @@ of any place in the plan the screen is locked once before the first group.
   gets mode 0500 if an interrupted open left 0700. `keyer status` and
   `keyer check` print a WARNING when a closed mount point has another mode.
   SIGHUP, like SIGINT and SIGTERM, cancels the command with cleanup.
-- Paths of `ssh`, `ssh-add`, `loginctl`, `fusermount3`, `hdiutil` are
-  absolute, from platform defaults; tests substitute their own.
+- Paths of `ssh`, `ssh-add`, `loginctl`, `fusermount3`, `hdiutil`, `gpg`,
+  `gpgconf` are absolute, from platform defaults (macOS: `gpg` and
+  `gpgconf` from the first of Homebrew, MacPorts, GPG Suite that holds
+  both); tests substitute their own.
+- Step 4a runs before the first unmount attempt, within the vault's own
+  10 s, so `closer.MaxDuration` is unchanged. The agent is stopped first,
+  then the home is removed: the derived secret key leaves the agent memory
+  and `private-keys-v1.d`, and no agent socket holds the mount. A failed
+  `gpgconf` is a step error; the home is removed anyway.
 - The GNOME keyring (Secret Service) stays unlocked; locking it is a separate
   step after verification.
 
@@ -468,8 +529,12 @@ of any place in the plan the screen is locked once before the first group.
 - Fields: time with time zone, event (`open-request`, `open-ok`, `open-fail`,
   `close-start`, `close-step`, `close-done`, `close-cascade`, `close-timer`
   (detail `max-open` or `idle-close`), `idle-unavailable`, `key-removed`,
-  `watch-start`, `watchdog`), place, slot label, first 8 characters of SHA-256 of the
-  credential ID, pid, result, `prev` — SHA-256 of the previous line.
+  `watch-start`, `watchdog`, `gpg-request`, `gpg-open`, `gpg-close`), place,
+  slot label (`resident` for a request to a resident credential before the
+  key has answered), first 8 characters of SHA-256 of the credential ID or,
+  for a resident credential, of the user ID, pid, result, `prev` — SHA-256 of
+  the previous line. The `key add` probe is a `check-request`. OpenPGP
+  fingerprints are not recorded.
 - The journal contains no secrets, salts, hmac-secret output or paths inside
   the vault. It contains no settings data either: a service is `service-N`
   (numbered through the whole close plan), a stop error is an exit code
@@ -514,6 +579,14 @@ of any place in the plan the screen is locked once before the first group.
     UTF-16 `ReadConsole` buffers of package `os`.
     `term.ReadPassword` is not used: it collects input in a growing slice,
     and arrays abandoned during growth keep the start of the phrase.
+- OpenPGP key (§13): the HKDF seeds are `secret.Buffer`s, and the binary
+  secret key goes into a locked buffer of fixed capacity and from there to
+  the stdin pipe of `gpg --import` (no armor, no `string`). WARNING,
+  residual: `go-crypto` and `circl` keep the private scalars and the
+  serialized packets on the Go heap, unlocked and not zeroed; `Destroy`
+  zeroes the scalars it can reach. The exposure is bounded by the life of
+  the `keyer gpg` process, which runs `Harden` first (no core dumps, no
+  `ptrace`).
 - WARNING, residual: SHA-256 and AES round variables in registers and on the
   goroutine stack (the stack is not locked; values are overwritten, but
   zeroing is not guaranteed); copies inside `gocryptfs`, `hdiutil`,
@@ -545,14 +618,15 @@ the core interfaces and are selected by file name suffix.
 | Package | Core | Linux | macOS | Windows |
 |---|---|---|---|---|
 | `cmd/keyer` | `main.go` — command parsing | — | — | — |
-| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
+| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
 | `internal/platform` | `platform.go` — interface set, `Auditor` | `platform_linux.go`, `audit_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
 | `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
 | `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
 | `internal/vault` | `vault.go` (`Vault`, `State`, `.keyer-id` check), `vaulttest/fake.go` | `gocryptfs_linux.go`, `mount_linux.go` | `sparsebundle_darwin.go`, `mount_darwin.go` | `cppcryptfs_windows.go`, `mount_windows.go` |
 | `internal/watch` | `watch.go` (loop, watchdog, timers, `Presence`), `idle.go` (`IdleSource`, gdbus and ioreg sources, parsers) | `presence_linux.go`, `notify_linux.go` | `presence_darwin.go` | `presence_windows.go`, `idle_windows.go` |
-| `internal/closer` | `close.go` (order, timeouts), `ssh.go`, interfaces `Procs`, `Locker` | `procs_linux.go`, `lock_linux.go` | `procs_darwin.go`, `lock_darwin.go` | `procs_windows.go`, `lock_windows.go`, `rm_windows.go` |
+| `internal/closer` | `close.go` (order, timeouts), `ssh.go`, `gpg.go`, interfaces `Procs`, `Locker` | `procs_linux.go`, `lock_linux.go` | `procs_darwin.go`, `lock_darwin.go` | `procs_windows.go`, `lock_windows.go`, `rm_windows.go` |
 | `internal/journal` | `journal.go` | — | — | — |
+| `internal/openpgpkey` | `openpgpkey.go` (derivation, recipients file) | — | — | — |
 | `internal/config` | `settings.go`, `paths.go` (interface) | `paths_linux.go` | `paths_darwin.go` | `paths_windows.go` |
 | `internal/ipc` | `ipc.go` (protocol) | `peer_linux.go` | `peer_darwin.go` | `peer_windows.go` |
 | `internal/secret` | `secret.go` (`Buffer`, `Wipe`) | `mlock_linux.go`, `harden_linux.go` | `mlock_darwin.go`, `harden_darwin.go` | `mlock_windows.go`, `harden_windows.go` |
@@ -566,7 +640,9 @@ the core interfaces and are selected by file name suffix.
 | Unit tests | `go test -race ./...` | development machine |
 | Cryptography | RFC 5869 vectors; wrap and unwrap; wrong key, modified header, foreign `vault_id` are refused | development machine |
 | Header and phrase parsing | `go test -fuzz` | development machine |
-| libfido2 tool backend | fake `fido2-assert` in `t.TempDir()` | development machine |
+| libfido2 tool backend | fake `fido2-assert` in `t.TempDir()`, also with `-r` | development machine |
+| Resident credential | `key add` probe refuses a second credential; open, slot add and check without `keys.json`; two credentials on a key refused; a format-1 header from before resident slots still opens | development machine |
+| OpenPGP key | guard: fixed inputs give pinned fingerprints and a pinned SHA-256 of the public key; inputs, sources and generations give different keys; the real `gpg` imports the key with the same fingerprints and decrypts; `gpg open` with a fake and with the real GnuPG; the close step stops the agent before the unmount | development machine |
 | Device list | default list for an empty `keys.json`; custom list with another vendor in the watcher, the key backends and `keyer check`; invalid entries refused | development machine |
 | FAILED counts as LOCKED | fake `Presence` that fails and hangs: close is called; a failed journal write means no open | development machine |
 | Close | `sleep` processes from a temp directory; fake `ssh`, `ssh-add`, `loginctl`, `fusermount3` log their calls to a file | development machine |
@@ -600,6 +676,17 @@ SSH agent or the screen session. Test constructors refuse paths outside
    not interfere with the other steps.
 6. A client that starts a service on demand does not start it while the vault
    is closed — to be checked on a copy, not on the real socket.
+7. Resident credential on the YubiKey C Bio 5.8.0: `fido2-cred -r` with
+   `-c 3`; `fido2-assert -G -r -h` prints six lines per assertion with the
+   user ID fifth; the probe with UV answers for an existing credential and
+   returns `FIDO_ERR_NO_CREDENTIALS` for a key without one;
+   `credProtect=uv-required` hides the credential from `-r` without UV.
+   `docs/manual-checks.md` §1.2, §1.9.
+8. Windows: an empty allow list returns the resident credential with its
+   user ID and hmac-secret in PRF form, identical to Linux.
+9. The derived OpenPGP fingerprints match on Linux and macOS for the same key
+   and phrase (§1.9, §2.6), and `git-remote-gcrypt` pushes and clones with
+   `GNUPGHOME` from `keyer gpg open`.
 
 ## 12. Security
 
@@ -611,6 +698,8 @@ SSH agent or the screen session. Test constructors refuse paths outside
 | Came to the machine after key removal | session, screen, no key | screen locked, vaults unmounted, `ControlPath` sockets closed, SSH agent empty |
 | Process of the same user started after open | user privileges | no core dump or `ptrace` of Keyer (Linux, macOS), no process memory access (Windows DACL); the watcher socket checks the uid |
 | Holds the key, without fingerprint or PIN | key | hmac-secret is not returned without touch and user verification (alwaysUv) |
+| Process of the same user while the key is inserted and `keyer gpg open` has run | user privileges, the GnuPG home path | WARNING: can use and export the derived secret key through its gpg-agent (`gpg --export-secret-keys` asks nothing); the leak lasts beyond removal. Removal stops the agent; a key that leaked is replaced by a new generation (§13) |
+| Program that sends its own assertion for RP ID `keyer:` and gets a touch | user privileges, a touch obtained under a pretext | WARNING: with the salt of a slot or of the OpenPGP key it obtains the same output as Keyer. The salts are public (`keyer.json`, this document); only the touch and the fingerprint stand in the way. Touch only when Keyer itself asked |
 
 Out of scope: root and malware installed before the vault was opened (can
 replace the watcher or read memory); server-side sessions and anything copied
@@ -663,3 +752,109 @@ model assumption does not hold.
 - Copies in registers and on the stack, in the memory of vault backends and
   libfido2 tools (§8).
 - Linux: the GNOME keyring stays unlocked (§6.2).
+- OpenPGP key (§13): while it is in the agent, the secret key file in
+  `<mnt>/.keyer/gpg/private-keys-v1.d` has no passphrase. It is encrypted at
+  rest with the vault, removed by the close sequence, and replaced at the
+  next `gpg open`; after a crash it stays inside the closed vault until then.
+  `go-crypto` keeps key material on the heap (§8).
+- The derived keys depend on fixed parameters and on the serialization of
+  `go-crypto`: a change of any parameter changes every key at once, the
+  phrase key included, and data encrypted to the old keys can no longer be
+  decrypted. The guard test pins the fingerprints; `go.sum` pins the
+  library versions.
+- A hardware key reset (FIDO reset) deletes the resident credential: every
+  slot and OpenPGP key from it is lost; vaults open with the other key or the
+  phrase, and the repositories need a new recipient list.
+- The recovery phrase used for the OpenPGP key is a phrase in the Keyer
+  format (`keyer gpg ... --phrase`). Which phrase is the third recipient — a
+  vault's phrase or a separate one — is not fixed by Keyer: `init` makes a
+  new phrase per vault.
+
+## 13. OpenPGP key from the hardware key
+
+### 13.1. Derivation
+
+- Input: `H = hmac-secret(resident credential, PRFSalt("keyer/openpgp/v1/gen-<n>"))`
+  (32 bytes, generation `n` = 1 unless `--generation` says otherwise), or the
+  16-byte entropy of a recovery phrase. The PRF input is shorter than a slot
+  `prf_input` (32 bytes) and differs from the check input
+  `keyer/check/v1` and the probe input `keyer/probe/v1`, so no slot salt can
+  equal it.
+- Seeds: `HKDF-SHA256(IKM, salt="keyer/openpgp/v1",
+  info="keyer/openpgp-<key|phrase>/v1/gen-<n>/<primary|subkey>")`, 32 bytes
+  each, in locked memory. The labels differ from the KEK labels and between
+  key and phrase.
+- Key: OpenPGP v4 (gpg 2.x does not read v6). Primary EdDSA on Ed25519
+  (certify, sign) from the primary seed, subkey ECDH on Curve25519 (encrypt;
+  KDF SHA-512, AES-256 as `go-crypto` sets them) from the subkey seed.
+  Creation time 2026-01-01 00:00:00 UTC for both keys and the
+  self-signatures, no expiry, user ID `keyer` (neutral: the public key names
+  neither the person nor the machine), preferred hash SHA-256, preferred
+  ciphers AES-256 and AES-128, no compression, no AEAD.
+- Each seed is read through a reader that holds exactly that seed and fails
+  on any further read: the keys do not depend on the order in which
+  `go-crypto` draws randomness, and a version that draws more fails instead
+  of producing other keys. The self-signatures get a generator that always
+  fails: Ed25519 signatures are deterministic and the salt notation is off
+  (`NonDeterministicSignaturesViaNotation=false`), so the whole public key is
+  reproducible byte for byte.
+- The legacy Ed25519 curve object of `go-crypto` is in an internal package;
+  it is taken from the exported `packet.GetEdDSACurveFromAlgID`. `check`
+  verifies algorithm, curves, v4 and both self-signatures after every
+  derivation.
+- Guard (`internal/openpgpkey`, `TestDerivedKeysPinned`): fixed inputs give
+  pinned primary and subkey fingerprints and a pinned SHA-256 of the
+  public key. A failing guard after a dependency update means the release
+  would change every key: it is not released.
+
+### 13.2. Commands
+
+- `keyer gpg public [--pin|--phrase] [--generation <n>]` — touch (or phrase),
+  the armored public key to stdout, fingerprints to stderr. The recipients
+  of a repository are the keys of both hardware keys and of the phrase,
+  appended to one file.
+- `keyer gpg open <place> [--pin|--phrase] [--generation <n>]` — the same
+  gate as `open` (armed watcher, key inserted); the place must be open and
+  carry its vault label. Then:
+  1. GnuPG home `<mnt>/.keyer/gpg`, mode 0700; a home left by an earlier run
+     is stopped and removed first. The home plus the longest agent socket
+     name must stay under 104 bytes (`sun_path` on macOS), else refused.
+  2. Touch, derivation.
+  3. `<mnt>/.keyer/gpg-recipients.asc`, if present: every armored public key
+     block is parsed; the derived fingerprint must be among them (otherwise
+     refused: another key, generation or phrase), then the file is imported.
+     Without it, a WARNING and only the derived key.
+  4. The binary secret key from a locked buffer to the stdin of `gpg
+     --homedir <home> --batch --no-tty --pinentry-mode error --import`;
+     `gpg --list-secret-keys` must show the fingerprint.
+  5. The home path to stdout, for `GNUPGHOME`.
+  Any failure after step 1 stops the agent and removes the home.
+- `keyer gpg close <place>` — stops the agent and removes the home; the place
+  stays open.
+- Close sequence: step 4a (§6.1) for every open vault with a GnuPG home,
+  including key removal and the watcher start. So the key is in an agent
+  only while the hardware key is inserted and the place is open.
+
+### 13.3. Why the agent home is inside the vault
+
+`gpg --import` hands the key to gpg-agent, which writes it to
+`private-keys-v1.d/<keygrip>.key` without a passphrase (an import with a
+passphrase would need pinentry, which Keyer avoids). A home on an unencrypted
+disk would leave the key there after a crash. Inside the vault the file is
+encrypted at rest, goes away with the close step, and no file outside the
+vault holds it. The gpg-agent ephemeral key store (`--ephemeral`) would keep
+the key off disk entirely; its behavior with an import was not verified and
+is an open item.
+
+### 13.4. Open items
+
+1. On-device checks: §11, items 7–9.
+2. Stopping the agent on screen lock as well as on key removal.
+3. Recovery phrase for the OpenPGP key: whether `init` and `slot add` should
+   accept an existing phrase instead of making a new one per vault, so one
+   phrase serves the vaults and the repositories.
+4. `git-remote-gcrypt` leftovers after `kill -9` (`$TMPDIR/git-remote-gcrypt-*`
+   with decrypted history) are outside Keyer; a startup cleanup is not
+   implemented.
+5. `keyer status` does not yet list which slots of a header name credentials
+   that no longer exist on any key.
