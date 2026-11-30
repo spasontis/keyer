@@ -508,3 +508,51 @@ func SaveKeyList(path string, k *KeyList) error {
 func CredTag(credID []byte) string {
 	return credTag(credID)
 }
+
+// Machine is machine.json outside the vault: settings of this machine that
+// must work with no place open. Not a secret and not carried to other
+// machines: paths differ per machine.
+type Machine struct {
+	Format int `json:"format"`
+	// SSH.ControlDir is closed by every close of everything (key removed,
+	// poll failing, keyer close all, watcher start), with or without open
+	// places: master connections opened by a touch must not outlive the key.
+	SSH SSH `json:"ssh,omitempty"`
+}
+
+// Validate checks the format and that the ControlPath directory is absolute.
+func (m *Machine) Validate() error {
+	if m.Format != SettingsFormat {
+		return bad("machine.json: format %d, expected %d", m.Format, SettingsFormat)
+	}
+	if m.SSH.ControlDir != "" {
+		if err := absPath(m.SSH.ControlDir); err != nil {
+			return bad("machine.json: ssh.control_dir: %v", err)
+		}
+	}
+	return nil
+}
+
+// ParseMachine parses machine.json.
+func ParseMachine(data []byte) (*Machine, error) {
+	var m Machine
+	if err := decodeStrict(data, &m); err != nil {
+		return nil, fmt.Errorf("%w: machine.json: %v", ErrSettings, err)
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// LoadMachine reads machine.json; a missing file yields empty settings.
+func LoadMachine(path string) (*Machine, error) {
+	data, err := readLimited(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &Machine{Format: SettingsFormat}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ParseMachine(data)
+}

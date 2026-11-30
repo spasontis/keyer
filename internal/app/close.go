@@ -25,10 +25,12 @@ const (
 	// clients, services, holders, the vault and the SSH sockets from their
 	// settings. The SSH agent and the screen are not touched.
 	closePlace closeMode = iota
-	// closeAll closes everything, plus ssh-add -D and screen lock.
+	// closeAll closes everything, plus the sockets of machine.json,
+	// ssh-add -D and screen lock.
 	closeAll
-	// closeStartup runs at watcher start: everything, but the screen and the
-	// agent only if some vault was not locked.
+	// closeStartup runs at watcher start: everything and the sockets of
+	// machine.json, but the screen and the agent only if some vault was not
+	// locked.
 	closeStartup
 )
 
@@ -222,6 +224,16 @@ func (a *App) closePlaces(ctx context.Context, l config.Layout, lerr error, targ
 		plan.AgentClear, plan.LockScreen = true, true
 	case closeStartup:
 		plan.AgentClear, plan.LockScreen = anyOpen, anyOpen
+	}
+	if mode != closePlace && lerr == nil {
+		// Sockets of this machine close with everything even when no place
+		// is open. An unreadable machine.json leaves them open: not confirmed.
+		if m, err := config.LoadMachine(l.Machine()); err != nil {
+			errs = append(errs, err)
+			unconfirmed = true
+		} else if d := m.SSH.ControlDir; d != "" && !slices.Contains(plan.SSHControlDirs, d) {
+			plan.SSHControlDirs = append(plan.SSHControlDirs, d)
+		}
 	}
 	c := a.closer(j)
 	rep := c.Close(ctx, plan)

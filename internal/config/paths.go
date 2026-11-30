@@ -25,7 +25,7 @@ import (
 type Layout struct {
 	Data   string // place roots
 	State  string // journal
-	Config string // keys.json
+	Config string // keys.json, machine.json
 	Run    string // watcher socket, directory 0700
 }
 
@@ -47,6 +47,9 @@ func (l Layout) Socket() string { return filepath.Join(l.Run, "watch.sock") }
 
 // Keys returns the key list path.
 func (l Layout) Keys() string { return filepath.Join(l.Config, "keys.json") }
+
+// Machine returns the machine settings path.
+func (l Layout) Machine() string { return filepath.Join(l.Config, "machine.json") }
 
 // reserved holds the close command words that cannot be a place.
 var reserved = map[string]bool{"all": true}

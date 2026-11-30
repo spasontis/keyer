@@ -541,3 +541,77 @@ func TestCloseGroupsLockFirst(t *testing.T) {
 		t.Fatalf("lock:\n%s", tr)
 	}
 }
+
+// sshHangRunner blocks on ssh until its context ends.
+type sshHangRunner struct{ tr *trace }
+
+func (r *sshHangRunner) Run(ctx context.Context, argv []string) error {
+	r.tr.add("run %s", strings.Join(argv, " "))
+	if filepath.Base(argv[0]) == "ssh" {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+// Guard: a failed `ssh -O exit` (stale socket, mux mismatch) left the
+// socket in place, and ControlMaster auto kept serving sessions without
+// the key until ControlPersist ran out.
+func TestFailedMasterExitRemovesSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no ControlMaster on Windows")
+	}
+	dir, err := os.MkdirTemp("", "kcm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "a")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	tr := &trace{}
+	c, _ := newCloser(tr, newProcs(tr))
+	c.Runner = &fakeRunner{tr: tr, fail: map[string]bool{"ssh": true}}
+	rep := c.Close(context.Background(), Plan{SSHControlDirs: []string{dir}})
+	if err := rep.Err(); err != nil {
+		t.Fatalf("socket removed, close must be confirmed: %v", err)
+	}
+	if _, err := os.Stat(sock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket file left after a failed -O exit: %v", err)
+	}
+}
+
+// A hung master costs one SocketTimeout, not the whole SSH step: the next
+// socket and ssh-add -D still run.
+func TestHungMasterDoesNotBlockOthers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no ControlMaster on Windows")
+	}
+	dir, err := os.MkdirTemp("", "kcm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	for _, n := range []string{"a", "b", "c"} {
+		ln, err := net.Listen("unix", filepath.Join(dir, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+	}
+	tr := &trace{}
+	c, _ := newCloser(tr, newProcs(tr))
+	c.Runner = &sshHangRunner{tr: tr}
+	c.Close(context.Background(), Plan{SSHControlDirs: []string{dir}, AgentClear: true})
+	for _, n := range []string{"a", "b", "c"} {
+		if _, err := os.Stat(filepath.Join(dir, n)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("socket %s left", n)
+		}
+	}
+	if tr.index("run "+fk("ssh-add")+" -D") < 0 {
+		t.Fatalf("ssh-add -D not reached:\n%s", tr)
+	}
+}

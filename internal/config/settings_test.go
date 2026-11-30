@@ -322,3 +322,23 @@ func TestSettingsLevelAndTimers(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMachine(t *testing.T) {
+	if m, err := ParseMachine([]byte(`{"format":1,"ssh":{"control_dir":"/x/cm"}}`)); err != nil || m.SSH.ControlDir != "/x/cm" {
+		t.Fatalf("valid: %v %v", m, err)
+	}
+	for _, bad := range []string{
+		`{"format":2}`,
+		`{"format":1,"ssh":{"control_dir":"cm"}}`,
+		`{"format":1,"ssh":{"control_dir":"/x/../cm"}}`,
+		`{"format":1,"other":1}`,
+	} {
+		if _, err := ParseMachine([]byte(bad)); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+	m, err := LoadMachine(t.TempDir() + "/machine.json")
+	if err != nil || m.SSH.ControlDir != "" {
+		t.Fatalf("missing file: %v %v", m, err)
+	}
+}

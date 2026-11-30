@@ -130,6 +130,7 @@ func TestPollErrorCloses(t *testing.T) {
 	p := &fakePresence{present: true}
 	c := &closes{}
 	w, _ := newWatcher(p, c)
+	w.PollErrors = 1
 	run(t, w)
 	eventually(t, "armed", func() bool { return w.Status().Armed() })
 	p.set(true, errors.New("sysfs not readable"))
@@ -457,4 +458,96 @@ func TestPingsDuringLongClose(t *testing.T) {
 	if n := during.Load(); n < 5 {
 		t.Fatalf("heartbeats during 300 ms close: %d", n)
 	}
+}
+
+// scriptPresence answers a scripted sequence of polls, then repeats the last.
+type scriptPresence struct {
+	mu    sync.Mutex
+	steps []countStep
+	i     int
+}
+
+type countStep struct {
+	n   int
+	err error
+}
+
+func (c *scriptPresence) Present(ctx context.Context, ids []config.USBID) (bool, error) {
+	n, err := c.Count(ctx, ids)
+	return n > 0, err
+}
+
+func (c *scriptPresence) Count(context.Context, []config.USBID) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.steps[c.i]
+	if c.i < len(c.steps)-1 {
+		c.i++
+	}
+	return s.n, s.err
+}
+
+func (c *scriptPresence) done() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.i == len(c.steps)-1
+}
+
+var errSlow = errors.New("ioreg: context deadline exceeded")
+
+// Guard: one slow poll (13:46 and 14:21 on 30.11.2026, ioreg over 2 s) locked
+// the screen and cleared the agent although the key never left.
+func TestSinglePollErrorTolerated(t *testing.T) {
+	p := &scriptPresence{steps: []countStep{{1, nil}, {1, nil}, {0, errSlow}, {0, errSlow}, {1, nil}}}
+	c := &closes{}
+	w, _ := newWatcher(p, c)
+	run(t, w)
+	eventually(t, "script done", p.done)
+	time.Sleep(50 * time.Millisecond)
+	if c.has("poll-error") || c.has("key-removed") {
+		t.Fatalf("tolerated poll errors closed: %v", c.reasons)
+	}
+	eventually(t, "armed again", func() bool { return w.Status().Armed() })
+}
+
+func TestPollErrorsInARowClose(t *testing.T) {
+	p := &scriptPresence{steps: []countStep{{1, nil}, {1, nil}, {0, errSlow}}}
+	c := &closes{}
+	w, _ := newWatcher(p, c)
+	run(t, w)
+	eventually(t, "close after errors in a row", func() bool { return c.has("poll-error") })
+}
+
+// A key removed while polls were failing closes on the first successful
+// poll, even with no vault registered (only SSH sockets to close).
+func TestRemovalAfterToleratedErrorCloses(t *testing.T) {
+	p := &scriptPresence{steps: []countStep{{1, nil}, {1, nil}, {0, errSlow}, {0, nil}}}
+	c := &closes{}
+	w, _ := newWatcher(p, c)
+	run(t, w)
+	eventually(t, "close on removal", func() bool { return c.has("key-removed") })
+}
+
+func TestCountDropAfterToleratedErrorCloses(t *testing.T) {
+	p := &scriptPresence{steps: []countStep{{2, nil}, {2, nil}, {0, errSlow}, {1, nil}}}
+	c := &closes{}
+	w, _ := newWatcher(p, c)
+	run(t, w)
+	eventually(t, "close on count drop", func() bool { return c.has("key-removed") })
+}
+
+// With a vault registered a poll error closes at once: FAILED counts as
+// LOCKED for vaults.
+func TestPollErrorWithPlaceClosesAtOnce(t *testing.T) {
+	p := &fakePresence{present: true}
+	c := &closes{}
+	w, _ := newWatcher(p, c)
+	w.PollErrors = 1000
+	run(t, w)
+	eventually(t, "armed", func() bool { return w.Status().Armed() })
+	if err := w.Register(Registration{Place: "sessions"}); err != nil {
+		t.Fatal(err)
+	}
+	p.set(true, errors.New("ioreg slow"))
+	eventually(t, "close on first poll error", func() bool { return c.has("poll-error") })
 }

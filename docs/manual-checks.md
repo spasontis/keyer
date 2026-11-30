@@ -306,6 +306,15 @@ the SSH agent is not cleared.
 3. A key with the full interface set: `ioreg -r -c IOUSBHostDevice -l | grep
    -E 'idVendor|idProduct'`.
    Expected: idVendor 4176 (0x1050), idProduct in the default list.
+4. SSH sockets without a place: `machine.json` with `ssh.control_dir` set to
+   the `ControlPath` directory of `~/.ssh/config`, no place open. Open a
+   master connection with a FIDO key (`ssh <host> true`, touch), check
+   `ssh -O check <host>`, remove the key.
+   Expected: the socket is gone from the directory, `ssh -O check <host>`
+   reports no master, the next `ssh <host>` without the key fails. Journal:
+   `key-removed`, `close-step` `ssh` with `ok`. The watcher log has no
+   "socket file removed": the system `/usr/bin/ssh` stopped a master opened
+   by another OpenSSH build (Homebrew) through the mux protocol.
 
 ### 2.4. Levels and timers
 

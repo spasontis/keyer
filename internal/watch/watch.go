@@ -1,7 +1,7 @@
 // Package watch is the key removal watcher. Removal of any device from the
 // USB ID list closes all vaults. FAILED counts as LOCKED: a poll error, a
 // device event error and a main loop stall longer than the watchdog timeout
-// also close everything.
+// also close everything; poll errors close after PollErrors in a row.
 package watch
 
 import (
@@ -121,6 +121,14 @@ type Watcher struct {
 	Interval    time.Duration // poll, 1 s
 	Watchdog    time.Duration // loop stall, 5 s
 	PollTimeout time.Duration // single poll timeout, 2 s
+	// PollErrors is the number of failed polls in a row that closes
+	// everything while no place is registered, 3. A single slow ioreg (over
+	// 2 s after sleep or under load) is not a removed key: until the limit
+	// the watcher is not armed (open is refused) and only the SSH sockets of
+	// machine.json stay open. With a place registered the first failed poll
+	// closes everything: FAILED counts as LOCKED for vaults. A successful
+	// poll that sees no key closes at once, whatever errors preceded it.
+	PollErrors int
 	// CloseTimeout bounds one close, 120 s. The close sequence gives each
 	// vault its own timeout (closer.MaxDuration: 45 s for one vault, 65 s
 	// for two in one level, 115 s for three levels with one vault each), so
@@ -142,6 +150,7 @@ type Watcher struct {
 	registered map[string]*reg
 	lastPoll   time.Time
 	count      int // key count of the previous poll (Counter)
+	pollErrs   int // failed polls in a row
 
 	// Unconfirmed close: retry no earlier than retryAt.
 	pending    bool
@@ -164,6 +173,9 @@ func (w *Watcher) defaults() {
 	}
 	if w.PollTimeout == 0 {
 		w.PollTimeout = 2 * time.Second
+	}
+	if w.PollErrors == 0 {
+		w.PollErrors = 3
 	}
 	if w.CloseTimeout == 0 {
 		w.CloseTimeout = 120 * time.Second
@@ -596,12 +608,22 @@ func (w *Watcher) poll(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	registered := w.hasRegistered()
 	w.mu.Lock()
 	wasHealthy, wasPresent, wasCount := w.healthy, w.present, w.count
 	w.lastPoll = w.Now()
+	tolerated := false
 	if err != nil {
-		w.healthy, w.present, w.count = false, false, 0
+		w.pollErrs++
+		if !registered && w.pollErrs < w.PollErrors {
+			// Not armed, but the last known key state is kept: a removal
+			// seen by the next successful poll still closes everything.
+			w.healthy, tolerated = false, true
+		} else {
+			w.healthy, w.present, w.count = false, false, 0
+		}
 	} else {
+		w.pollErrs = 0
 		w.healthy, w.present = true, present
 		if counted {
 			w.count = n
@@ -621,8 +643,10 @@ func (w *Watcher) poll(ctx context.Context) {
 	}
 
 	switch {
+	case tolerated:
+		w.logf("error: poll %d of %d failed in a row, closing at %d: %v", w.pollErrs, w.PollErrors, w.PollErrors, err)
 	case err != nil:
-		if wasHealthy || w.hasRegistered() {
+		if wasHealthy || wasPresent || w.hasRegistered() {
 			_ = w.Journal.Write(journal.Entry{Event: journal.KeyRemoved, Result: journal.ResultError, Detail: "poll: " + err.Error()})
 			w.closeAll("poll-error")
 		} else if w.retryDue() {
@@ -635,9 +659,10 @@ func (w *Watcher) poll(ctx context.Context) {
 		} else if w.retryDue() {
 			w.closeAll("close-retry")
 		}
-	case counted && wasHealthy && n < wasCount:
+	case counted && n < wasCount:
 		// Fewer keys, but at least one remains: one of several was removed.
-		// The one that opened the vault may be gone.
+		// The one that opened the vault may be gone. wasCount is 0 after a
+		// closing poll error and kept across tolerated ones.
 		_ = w.Journal.Write(journal.Entry{Event: journal.KeyRemoved, Detail: fmt.Sprintf("keys %d, previously %d", n, wasCount)})
 		w.closeAll("key-removed")
 	}

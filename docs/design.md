@@ -150,7 +150,7 @@ child process stdin and zeroed by the caller after `Open` and `Create`.
 | Ciphertext | `cipher/` | `cipher.sparsebundle` | `cipher\` |
 | Mount point | `mnt/` | `mnt/` | `mnt\` or a drive letter |
 | Header | `keyer.json` | `keyer.json` | `keyer.json` |
-| keys.json | `$XDG_CONFIG_HOME/keyer/` | `~/Library/Application Support/keyer/` | `%LOCALAPPDATA%\keyer\` |
+| keys.json, machine.json | `$XDG_CONFIG_HOME/keyer/` | `~/Library/Application Support/keyer/` | `%LOCALAPPDATA%\keyer\` |
 | Watcher socket | `$XDG_RUNTIME_DIR/keyer/` (without the variable — `$XDG_STATE_HOME/keyer/run/`) | `~/Library/Application Support/keyer/.run/` | `%LOCALAPPDATA%\keyer\.run\` |
 | Journal | `$XDG_STATE_HOME/keyer/` | `~/Library/Logs/keyer/` | `%LOCALAPPDATA%\keyer\` |
 
@@ -300,6 +300,13 @@ Unencrypted on the machine, besides `keyer.json`:
   modification times are visible;
 - `keys.json` (optional) — key labels, `cred_id` or `user_id`, the device
   list (USB IDs);
+- `machine.json` (optional) — settings of this machine that must work with
+  no place open: `{"format": 1, "ssh": {"control_dir": "<absolute path>"}}`.
+  The sockets in that directory close with every close of everything (key
+  removed, poll failing, `keyer close all`, watcher start), whether or not a
+  place is open; a place close does not touch them. An unreadable or invalid
+  file leaves the close unconfirmed and the watcher retries. Not carried to
+  other machines;
 - the journal (§7): time of every open, close and key removal, slot labels,
   place names, the first 8 characters of SHA-256 of `cred_id`, results of
   close steps. Service names from the settings and the output of their stop
@@ -378,7 +385,16 @@ on Linux, installed by root optionally.
 
 ### 5.3. FAILED counts as LOCKED
 
-- A netlink socket, poll or parse error closes all vaults.
+- A netlink socket or parse error closes all vaults. A poll error closes
+  everything at once while a place is registered; with no place registered
+  (only the `machine.json` sockets are at stake) it closes after 3 failed
+  polls in a row (`PollErrors`, up to about 9 s with a 1 s interval and a
+  2 s poll timeout). From the first failure the watcher is not armed and
+  open is refused. The last known key state is
+  kept across these failures, so a successful poll that sees no key, or
+  fewer keys, closes at once. Reason: on macOS a single `ioreg` over 2 s
+  (after sleep or under load) was taken for a removed key and locked the
+  screen with the key in place.
 - In-process watchdog: the main loop reports every second; no report for 5 s
   closes the vaults and exits with code 1.
 - Linux: `WATCHDOG=1` is sent to `NOTIFY_SOCKET` after every completed poll,
@@ -464,7 +480,7 @@ of any place in the plan the screen is locked once before the first group.
 | 3. Vault holders | `/proc/*/fd`, `/proc/*/cwd` of the current uid inside the mount point | `lsof -t +f -- <mount point>` | Restart Manager, `RmGetList` |
 | 4a. GnuPG (an open vault with `.keyer/gpg`) | `gpgconf --homedir <mnt>/.keyer/gpg --kill all`, then the directory is removed | same | — (no GnuPG step) |
 | 4. Vault | `fusermount3 -u`; if busy, step 3 and retry; then `-uz` | `hdiutil detach`; then `-force` | `cppcryptfsctl -u`; then `-f` |
-| 5. SSH | `ssh -O exit -S <socket> x` for every socket in the `ControlPath` directory; `ssh-add -D` | same | OpenSSH for Windows has no `ControlMaster`; `ssh-add -D` |
+| 5. SSH | `ssh -O exit -S <socket> x` for every socket in the `ControlPath` directories, 1 s each; a failed or hung exit removes the socket file (a master without its socket serves no new session); `ssh-add -D` | same | OpenSSH for Windows has no `ControlMaster`; `ssh-add -D` |
 | 6. Screen | `loginctl lock-session <session>` for the graphical session of the uid, wait for `LockedHint=yes`; fallback — D-Bus `org.freedesktop.ScreenSaver.Lock` | `pmset displaysleepnow`, then `sysadminctl -screenLock status`: password after sleep disabled or delayed is a step error | `LockWorkStation` from the user session |
 
 ### 6.2. Rules
