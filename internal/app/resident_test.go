@@ -195,3 +195,19 @@ func TestLegacyKeyStillWorks(t *testing.T) {
 		t.Fatalf("check output:\n%s", e.out)
 	}
 }
+
+// A vault right after init has no settings.json; closing it is not an error.
+func TestCloseWithoutSettings(t *testing.T) {
+	e := newEnv(t)
+	ctx := ctxT(t)
+	e.p.auth.insert("dev1")
+	e.must(e.a.KeyAdd(ctx, "key-1", false))
+	e.must(e.a.Init(ctx, "fresh", "key-1"))
+	e.startWatcher()
+	e.must(e.a.Open(ctx, "fresh", OpenOptions{}))
+	e.must(os.RemoveAll(vault.SettingsPath(e.fake("fresh").MountPoint())))
+	e.must(e.a.Close(ctx, "fresh"))
+	if e.state("fresh") == vault.StateOpen {
+		t.Fatal("place left open")
+	}
+}

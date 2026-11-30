@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -278,6 +279,11 @@ func (a *App) loadSettings(p *place, h *keyslot.Header, errs *[]error) *config.S
 		}
 	}
 	s, err := config.LoadSettings(vault.SettingsPath(p.v.MountPoint()))
+	// A vault right after init has no settings.json: no clients to stop, as
+	// openSettings reads it. The close is complete, so this is not an error.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		*errs = append(*errs, fmt.Errorf("%s: settings: %w", p.spec.Place, err))
 		return nil
