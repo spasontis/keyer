@@ -23,7 +23,10 @@ var CheckInput = []byte("keyer/check/v1")
 type CheckOptions struct {
 	// Touch requests hmac-secret from the key (touch).
 	Touch bool
-	// Key is a key label from the key list; empty means the first one.
+	// Key is a key label: a key with a credential ID in the key list
+	// selects that credential; anything else, and an empty label with a
+	// resident key or no key in the list, asks the resident credential of
+	// the inserted key (pickTarget).
 	Key string
 }
 
@@ -146,10 +149,11 @@ func (a *App) checkTouch(ctx context.Context, j journal.Writer, auth fido.Authen
 	if aerr != nil {
 		return aerr
 	}
-	key, err := pickKey(keys, label)
-	if err != nil {
-		return err
+	t := pickTarget(keys, label)
+	if t.legacy == nil {
+		return a.checkResident(ctx, j, auth, keys, t)
 	}
+	key := t.legacy
 	a.say("Touch key \"%s\"", key.Label)
 	out, err := a.requestHMAC(ctx, j, journal.CheckRequest, "", auth, key.Label, fido.AssertRequest{
 		RPID: key.RPID, CredID: key.CredID, Salt: fido.PRFSalt(CheckInput),
@@ -163,5 +167,35 @@ func (a *App) checkTouch(ctx context.Context, j journal.Writer, auth fido.Authen
 	fp := hex.EncodeToString(sum[:6])
 	_ = j.Write(journal.Entry{Event: journal.CheckResult, Slot: key.Label, Cred: credTag(key.CredID), Result: journal.ResultOK})
 	fmt.Fprintf(a.Out, "OK      hmac-secret assertion \"%s\": digest %s\n", key.Label, fp)
+	return nil
+}
+
+// checkResident asks the resident credential for the check output. The
+// digest differs from that of a non-resident credential on the same key:
+// they are different credentials.
+func (a *App) checkResident(ctx context.Context, j journal.Writer, auth fido.Authenticator, keys *config.KeyList, t target) error {
+	a.say("Touch key")
+	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, t.label, fido.PRFSalt(CheckInput), false)
+	if err != nil {
+		if errors.Is(err, fido.ErrNoCredentials) && len(keys.Keys) > 0 {
+			err = fmt.Errorf("%w: for a key with a credential ID use --key <label>", err)
+		}
+		_ = j.Write(journal.Entry{Event: journal.CheckResult, Slot: t.label, Result: journal.ResultError, Detail: err.Error()})
+		return err
+	}
+	sum := sha256.Sum256(d.HMAC.Bytes())
+	d.HMAC.Destroy()
+	tag := userTag(d.UserID)
+	if t.userID != nil && string(t.userID) != string(d.UserID) {
+		err := fmt.Errorf("the inserted key is not %q (user %s)", t.label, tag)
+		_ = j.Write(journal.Entry{Event: journal.CheckResult, Slot: t.label, Cred: tag, Result: journal.ResultError, Detail: err.Error()})
+		return err
+	}
+	name := "resident, user " + tag
+	if k, ok := keys.ByUserID(d.UserID); ok {
+		name = fmt.Sprintf("%q, %s", k.Label, name)
+	}
+	_ = j.Write(journal.Entry{Event: journal.CheckResult, Slot: t.label, Cred: tag, Result: journal.ResultOK})
+	fmt.Fprintf(a.Out, "OK      hmac-secret assertion (%s): digest %s\n", name, hex.EncodeToString(sum[:6]))
 	return nil
 }

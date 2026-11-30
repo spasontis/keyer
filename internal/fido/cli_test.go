@@ -77,6 +77,39 @@ func TestFakeProgram(t *testing.T) {
 		fmt.Println(base64.StdEncoding.EncodeToString(fakeOut(salt)))
 	case "assert-garbage":
 		fmt.Println("single line")
+	case "assert-rk", "assert-rk-two":
+		// Resident credential: no credential ID in the input, user ID in the
+		// output, only /dev/hidraw7 holds the credential.
+		dev := args[len(args)-1]
+		if len(in) != 3 {
+			fail("FIDO_ERR_INVALID_ARGUMENT")
+		}
+		if dev != "/dev/hidraw7" {
+			fail("FIDO_ERR_NO_CREDENTIALS")
+		}
+		salt, err := base64.StdEncoding.DecodeString(in[2])
+		if err != nil || len(salt) != 32 {
+			fail("FIDO_ERR_INVALID_ARGUMENT")
+		}
+		n := 1
+		if mode == "assert-rk-two" {
+			n = 2
+		}
+		for i := 0; i < n; i++ {
+			fmt.Println(in[0])
+			fmt.Println(in[1])
+			fmt.Println("AAAA")
+			fmt.Println("AAAA")
+			fmt.Println(base64.StdEncoding.EncodeToString(fakeUserID(i)))
+			fmt.Println(base64.StdEncoding.EncodeToString(fakeOut(salt)))
+		}
+	case "assert-rk-nouser":
+		fmt.Println(in[0])
+		fmt.Println(in[1])
+		fmt.Println("AAAA")
+		fmt.Println("AAAA")
+		fmt.Println("")
+		fmt.Println(base64.StdEncoding.EncodeToString(fakeOut(make([]byte, 32))))
 	case "cred":
 		if len(in) != 4 {
 			fail("FIDO_ERR_INVALID_ARGUMENT")
@@ -86,6 +119,12 @@ func TestFakeProgram(t *testing.T) {
 		}
 	}
 	os.Exit(0)
+}
+
+// fakeUserID is the user ID of the i-th fake resident credential: 32 bytes,
+// longer than the 16 Keyer writes, to check that the length is not assumed.
+func fakeUserID(i int) []byte {
+	return []byte(fmt.Sprintf("user-%d-0123456789abcdef0123456789", i))[:32]
 }
 
 func flag0(a []string) []string {
@@ -208,8 +247,11 @@ func TestCLIMakeCredential(t *testing.T) {
 	if string(cred.ID) != "new-cred" || cred.Device.Path != "/dev/hidraw9" {
 		t.Fatalf("credential %+v", cred)
 	}
-	if got := strings.Join(CredArgs("/dev/x"), " "); got != "-M -h -v -c 3 /dev/x es256" {
+	if got := strings.Join(CredArgs("/dev/x", false), " "); got != "-M -h -v -c 3 /dev/x es256" {
 		t.Fatalf("fido2-cred arguments: %s", got)
+	}
+	if got := strings.Join(CredArgs("/dev/x", true), " "); got != "-M -h -r -v -c 3 /dev/x es256" {
+		t.Fatalf("fido2-cred arguments, resident: %s", got)
 	}
 }
 
@@ -331,5 +373,82 @@ func TestCLITimeoutWithHeldPipe(t *testing.T) {
 	}
 	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("cancel took %v", d)
+	}
+}
+
+// A resident credential: -r in the arguments, three input lines without a
+// credential ID, the user ID from the fifth output line, the hmac-secret
+// output from the sixth; a key without the credential is skipped.
+func TestCLIDiscover(t *testing.T) {
+	c, dir := newFakeCLI(t, "assert-rk", "token")
+	salt := PRFSalt([]byte("resident input"))
+	got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", Salt: salt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.HMAC.Destroy()
+	if !hmac.Equal(got.HMAC.Bytes(), fakeOut(salt[:])) {
+		t.Fatal("output mismatch")
+	}
+	if string(got.UserID) != string(fakeUserID(0)) || len(got.UserID) != 32 {
+		t.Fatalf("user ID %q", got.UserID)
+	}
+	if got.Device.Path != "/dev/hidraw7" {
+		t.Fatalf("device %+v", got.Device)
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls.log"))
+	s := string(calls)
+	if !strings.Contains(s, "assert-rk -G -r -h -t up=true -t uv=true /dev/hidraw8") ||
+		!strings.Contains(s, "assert-rk -G -r -h -t up=true -t uv=true /dev/hidraw7") {
+		t.Fatalf("calls:\n%s", s)
+	}
+	if strings.Contains(s, base64.StdEncoding.EncodeToString(salt[:])) {
+		t.Fatalf("salt in arguments:\n%s", s)
+	}
+	if got := strings.Join(DiscoverArgs("/dev/x", true), " "); got != "-G -r -h -t up=true -v /dev/x" {
+		t.Fatalf("arguments with PIN: %s", got)
+	}
+}
+
+// Two Keyer credentials on one key are refused: the answer would depend on
+// the order the key keeps them in. An empty user ID is a protocol error.
+func TestCLIDiscoverErrors(t *testing.T) {
+	cases := map[string]error{
+		"assert-rk-two":    ErrManyCredentials,
+		"assert-rk-nouser": ErrProtocol,
+		"assert-garbage":   ErrProtocol,
+		"assert-up":        ErrUPRequired,
+	}
+	for mode, want := range cases {
+		c, _ := newFakeCLI(t, mode, "token")
+		c.IDs = []config.USBID{{VID: 0x1050, PID: 0x0402}}
+		got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:"})
+		if !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", mode, err, want)
+		}
+		if got.HMAC != nil {
+			t.Errorf("%s: output returned with an error", mode)
+		}
+	}
+	c, _ := newFakeCLI(t, "assert-rk", "token")
+	c.IDs = []config.USBID{{VID: 0x1050, PID: 0x0406}}
+	if _, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:"}); !errors.Is(err, ErrNoCredentials) {
+		t.Fatalf("key without the credential: %v", err)
+	}
+}
+
+// key add on the resident path passes -r to fido2-cred.
+func TestCLIMakeResident(t *testing.T) {
+	cli, dir := newFakeCLI(t, "assert", "token")
+	cli.IDs = []config.USBID{{VID: 0x1050, PID: 0x0402}}
+	if _, err := cli.MakeCredential(ctx(t), CredentialRequest{RPID: "keyer:", UserName: "keyer", UserID: make([]byte, 16), Resident: true}); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls.log"))
+	if !strings.Contains(string(calls), "cred -M -h -r -v -c 3 /dev/hidraw7 es256") {
+		t.Fatalf("calls:\n%s", calls)
+	}
+	if _, err := cli.MakeCredential(ctx(t), CredentialRequest{RPID: "keyer:", UserName: "keyer", UserID: make([]byte, MaxUserID+1), Resident: true}); err == nil {
+		t.Fatal("user ID above 64 bytes accepted")
 	}
 }

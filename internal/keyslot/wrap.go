@@ -1,6 +1,7 @@
 package keyslot
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"encoding/base64"
@@ -77,7 +78,9 @@ func (h *Header) newSlotID() (string, error) {
 func deriveKEK(kind string, ikm, vaultID []byte, slotID string) (*secret.Buffer, error) {
 	var info string
 	switch kind {
-	case KindFIDO2:
+	// A resident slot shares the label: its KEK differs by slot_id and its
+	// AAD by kind, and the hmac-secret output differs by credential.
+	case KindFIDO2, KindFIDO2RK:
 		info = infoKEK
 	case KindPhrase:
 		info = infoKEKPhrase
@@ -143,6 +146,34 @@ func (h *Header) AddFIDO2(m *secret.Buffer, label string, credID, prfInput []byt
 	return h.addSlot(m, Slot{
 		Kind: KindFIDO2, Label: label, RPID: RPID,
 		CredID: append([]byte(nil), credID...), PRFInput: append([]byte(nil), prfInput...),
+	}, hmacOut.Bytes())
+}
+
+// ResidentPRFInput returns the PRF input of the resident slots: the one
+// already in the header, or a new random one for the first resident slot.
+// All resident slots of a vault share it (Validate).
+func (h *Header) ResidentPRFInput() ([]byte, error) {
+	if rk := h.SlotsOf(KindFIDO2RK); len(rk) > 0 {
+		return append([]byte(nil), rk[0].PRFInput...), nil
+	}
+	return NewPRFInput()
+}
+
+// AddFIDO2RK wraps M with the hmac-secret output H of a resident
+// credential, named by its user ID. prfInput comes from ResidentPRFInput.
+func (h *Header) AddFIDO2RK(m *secret.Buffer, label string, userID, prfInput []byte, hmacOut *secret.Buffer) (*Slot, error) {
+	if hmacOut.Len() != HMACLen {
+		return nil, errors.New("hmac-secret output has invalid length")
+	}
+	if _, dup := h.SlotByUserID(userID); dup {
+		return nil, errors.New("the key already has a slot in this vault")
+	}
+	if rk := h.SlotsOf(KindFIDO2RK); len(rk) > 0 && !bytes.Equal(rk[0].PRFInput, prfInput) {
+		return nil, errors.New("prf_input differs from the other resident slots")
+	}
+	return h.addSlot(m, Slot{
+		Kind: KindFIDO2RK, Label: label, RPID: RPID,
+		UserID: append([]byte(nil), userID...), PRFInput: append([]byte(nil), prfInput...),
 	}, hmacOut.Bytes())
 }
 

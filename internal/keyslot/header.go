@@ -18,9 +18,14 @@ import (
 
 // Header format constants.
 const (
-	Format       = 1
-	KindFIDO2    = "fido2"
-	KindPhrase   = "phrase"
+	Format     = 1
+	KindFIDO2  = "fido2"
+	KindPhrase = "phrase"
+	// KindFIDO2RK is a slot of a resident credential: named by the user ID
+	// the key returns, not by a credential ID. The kind is new within
+	// Format 1: format is part of every slot AAD, so raising it would make
+	// the existing slots, the phrase slot among them, unopenable.
+	KindFIDO2RK  = "fido2-rk"
 	VaultIDLen   = 16
 	MasterKeyLen = 32
 	PRFInputLen  = 32
@@ -31,6 +36,7 @@ const (
 	SlotIDLen    = 8 // hex characters
 	MaxSlots     = 16
 	MaxCredIDLen = 1024
+	MaxUserIDLen = 64 // CTAP2 limit of user.id
 	MaxLabelLen  = 64
 	MaxHeader    = 64 << 10
 	// RPID is the relying party ID of Keyer credentials.
@@ -56,6 +62,7 @@ type Slot struct {
 	Label    string `json:"label"`
 	RPID     string `json:"rp_id,omitempty"`
 	CredID   []byte `json:"cred_id,omitempty"`
+	UserID   []byte `json:"user_id,omitempty"`
 	PRFInput []byte `json:"prf_input,omitempty"`
 	Nonce    []byte `json:"nonce"`
 	Wrapped  []byte `json:"wrapped"`
@@ -95,6 +102,16 @@ func (h *Header) Slot(idOrLabel string) (*Slot, bool) {
 	return nil, false
 }
 
+// SlotByUserID finds a resident credential slot by user ID.
+func (h *Header) SlotByUserID(uid []byte) (*Slot, bool) {
+	for i := range h.Slots {
+		if h.Slots[i].Kind == KindFIDO2RK && bytes.Equal(h.Slots[i].UserID, uid) {
+			return &h.Slots[i], true
+		}
+	}
+	return nil, false
+}
+
 // SlotsOf returns the slots of one kind in header order.
 func (h *Header) SlotsOf(kind string) []*Slot {
 	var out []*Slot
@@ -125,6 +142,8 @@ func (h *Header) Validate() error {
 	}
 	ids := map[string]bool{}
 	labels := map[string]bool{}
+	users := map[string]bool{}
+	var rkInput []byte
 	for i := range h.Slots {
 		s := &h.Slots[i]
 		if err := s.validate(); err != nil {
@@ -134,6 +153,21 @@ func (h *Header) Validate() error {
 			return fmt.Errorf("%w: slot %d is a duplicate", ErrHeader, i)
 		}
 		ids[s.ID], labels[s.Label] = true, true
+		if s.Kind != KindFIDO2RK {
+			continue
+		}
+		// The salt goes to the key before it is known which key answers:
+		// one touch opens the vault only if every resident slot expects
+		// the same salt.
+		if rkInput == nil {
+			rkInput = s.PRFInput
+		} else if !bytes.Equal(rkInput, s.PRFInput) {
+			return fmt.Errorf("%w: slot %d: resident slots have different prf_input", ErrHeader, i)
+		}
+		if users[string(s.UserID)] {
+			return fmt.Errorf("%w: slot %d: user_id is a duplicate", ErrHeader, i)
+		}
+		users[string(s.UserID)] = true
 	}
 	return nil
 }
@@ -159,11 +193,27 @@ func (s *Slot) validate() error {
 		if len(s.CredID) == 0 || len(s.CredID) > MaxCredIDLen {
 			return errors.New("cred_id")
 		}
+		if s.UserID != nil {
+			return errors.New("user_id in a credential ID slot")
+		}
+		if len(s.PRFInput) != PRFInputLen {
+			return errors.New("prf_input")
+		}
+	case KindFIDO2RK:
+		if s.RPID != RPID {
+			return errors.New("rp_id")
+		}
+		if s.CredID != nil {
+			return errors.New("cred_id in a resident slot")
+		}
+		if len(s.UserID) == 0 || len(s.UserID) > MaxUserIDLen {
+			return errors.New("user_id")
+		}
 		if len(s.PRFInput) != PRFInputLen {
 			return errors.New("prf_input")
 		}
 	case KindPhrase:
-		if s.RPID != "" || s.CredID != nil || s.PRFInput != nil {
+		if s.RPID != "" || s.CredID != nil || s.UserID != nil || s.PRFInput != nil {
 			return errors.New("extra fields in a phrase slot")
 		}
 	default:

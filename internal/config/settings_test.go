@@ -115,6 +115,38 @@ func TestKeyList(t *testing.T) {
 	}
 }
 
+// A resident key entry carries the user ID and no credential ID; mixing
+// the two forms is refused.
+func TestKeyListResident(t *testing.T) {
+	uid := []byte("0123456789abcdef")
+	ok := KeyList{Format: SettingsFormat, Keys: []Key{
+		{Label: "key-1", RPID: "keyer:", CredID: []byte{1}},
+		{Label: "key-2", RPID: "keyer:", Resident: true, UserID: uid},
+	}}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if k, found := ok.ByUserID(uid); !found || k.Label != "key-2" {
+		t.Fatal("resident key not found by user ID")
+	}
+	if _, found := ok.ByUserID([]byte{1}); found {
+		t.Fatal("non-resident key found by user ID")
+	}
+	for name, k := range map[string]Key{
+		"resident with cred_id":  {Label: "x", RPID: "keyer:", Resident: true, UserID: uid, CredID: []byte{1}},
+		"resident without uid":   {Label: "x", RPID: "keyer:", Resident: true},
+		"resident uid too long":  {Label: "x", RPID: "keyer:", Resident: true, UserID: make([]byte, 65)},
+		"non-resident with uid":  {Label: "x", RPID: "keyer:", CredID: []byte{1}, UserID: uid},
+		"non-resident no cred":   {Label: "x", RPID: "keyer:"},
+		"resident without rp_id": {Label: "x", Resident: true, UserID: uid},
+	} {
+		l := KeyList{Format: SettingsFormat, Keys: []Key{k}}
+		if err := l.Validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
 func TestKeysExample(t *testing.T) {
 	k, err := LoadKeyList(filepath.Join("..", "..", "docs", "keys.example.json"))
 	if err != nil {

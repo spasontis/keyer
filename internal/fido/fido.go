@@ -57,13 +57,45 @@ type AssertRequest struct {
 	PIN bool
 }
 
-// CredentialRequest creates a non-resident hmac-secret credential with
+// DiscoverRequest is an hmac-secret output request to the resident
+// credential of RPID: no credential ID, the key finds its own credential and
+// the response names it by user ID. Always up=true and uv=true, as in
+// AssertRequest; with credProtect=uv-required the key does not even reveal
+// that the credential exists without UV.
+type DiscoverRequest struct {
+	RPID string
+	// Salt is already in PRF form (PRFSalt).
+	Salt [32]byte
+	// PIN is the fallback path, as in AssertRequest.
+	PIN bool
+}
+
+// Discovered is the response of a resident credential.
+type Discovered struct {
+	// UserID is the user handle stored with the credential; not a secret.
+	// It is the only name of a resident credential in the response:
+	// fido2-assert -r prints no credential ID.
+	UserID []byte
+	// HMAC is the 32-byte hmac-secret output.
+	HMAC *secret.Buffer
+	// Device is the key that answered.
+	Device Device
+}
+
+// MaxUserID is the CTAP2 limit of user.id.
+const MaxUserID = 64
+
+// CredentialRequest creates an hmac-secret credential with
 // credProtect=uv-required.
 type CredentialRequest struct {
 	RPID     string
 	UserName string
 	UserID   []byte
 	PIN      bool
+	// Resident stores the credential on the key (discoverable): a machine
+	// needs no credential ID to use it. WARNING: a resident credential with
+	// the same rp_id and user ID replaces the earlier one on the key.
+	Resident bool
 }
 
 // Credential is a created credential. The ID is not a secret.
@@ -81,6 +113,10 @@ type Authenticator interface {
 	// HMACSecret requests the hmac-secret output (32 bytes) on touch.
 	// A key without this credential returns ErrNoCredentials.
 	HMACSecret(ctx context.Context, req AssertRequest) (*secret.Buffer, error)
+	// Discover requests the hmac-secret output of the resident credential
+	// of req.RPID on touch. A key without it returns ErrNoCredentials, a key
+	// with more than one returns ErrManyCredentials.
+	Discover(ctx context.Context, req DiscoverRequest) (Discovered, error)
 	// MakeCredential creates a credential on touch.
 	MakeCredential(ctx context.Context, req CredentialRequest) (Credential, error)
 }
@@ -100,6 +136,11 @@ var (
 	ErrDenied         = errors.New("request denied on the key")
 	ErrUnsupported    = errors.New("key does not support hmac-secret")
 	ErrProtocol       = errors.New("tool response not parsed")
+	// ErrManyCredentials means the key holds more than one resident
+	// credential of the rp_id. Keyer keeps one per key: the hmac-secret of a
+	// second assertion is not relied on, and the user ID that tells them
+	// apart is chosen at random per credential.
+	ErrManyCredentials = errors.New("more than one Keyer credential on the key: remove the extra one with fido2-token -D -i")
 )
 
 // Error is a libfido2 error with its original code.
@@ -168,6 +209,9 @@ func (Unimplemented) Devices(context.Context) ([]Device, error) {
 }
 func (Unimplemented) HMACSecret(context.Context, AssertRequest) (*secret.Buffer, error) {
 	return nil, ErrNotImplemented
+}
+func (Unimplemented) Discover(context.Context, DiscoverRequest) (Discovered, error) {
+	return Discovered{}, ErrNotImplemented
 }
 func (Unimplemented) MakeCredential(context.Context, CredentialRequest) (Credential, error) {
 	return Credential{}, ErrNotImplemented

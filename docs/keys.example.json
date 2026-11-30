@@ -6,6 +6,7 @@
     {"vendor": "20a0", "product": "42b1", "name": "example: another FIDO2 key"}
   ],
   "keys": [
-    {"label": "key-1", "rp_id": "keyer:", "cred_id": "ZXhhbXBsZS1jcmVkZW50aWFsLWlk"}
+    {"label": "key-1", "rp_id": "keyer:", "cred_id": "ZXhhbXBsZS1jcmVkZW50aWFsLWlk"},
+    {"label": "key-2", "rp_id": "keyer:", "resident": true, "user_id": "ZXhhbXBsZS11c2VyLWlk"}
   ]
 }

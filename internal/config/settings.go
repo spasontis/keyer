@@ -350,11 +350,16 @@ type KeyList struct {
 	Keys   []Key    `json:"keys"`
 }
 
-// Key is a credential on one FIDO2 key.
+// Key is a credential on one FIDO2 key. A non-resident credential is named
+// by its credential ID, which this file carries to other machines. A
+// resident credential lives on the key and is found there without this
+// file; its entry only maps the user ID to a label for messages.
 type Key struct {
-	Label  string `json:"label"`
-	RPID   string `json:"rp_id"`
-	CredID []byte `json:"cred_id"`
+	Label    string `json:"label"`
+	RPID     string `json:"rp_id"`
+	CredID   []byte `json:"cred_id,omitempty"`
+	Resident bool   `json:"resident,omitempty"`
+	UserID   []byte `json:"user_id,omitempty"`
 }
 
 // IDs returns the device list without duplicates. Empty devices and usb_ids
@@ -401,6 +406,16 @@ func (k *KeyList) Key(label string) (*Key, bool) {
 	return nil, false
 }
 
+// ByUserID finds a resident key by user ID.
+func (k *KeyList) ByUserID(uid []byte) (*Key, bool) {
+	for i := range k.Keys {
+		if k.Keys[i].Resident && bytes.Equal(k.Keys[i].UserID, uid) {
+			return &k.Keys[i], true
+		}
+	}
+	return nil, false
+}
+
 // Validate checks the key list.
 func (k *KeyList) Validate() error {
 	if k.Format != SettingsFormat {
@@ -418,7 +433,16 @@ func (k *KeyList) Validate() error {
 			return bad("keys.json: label %q is duplicated", key.Label)
 		}
 		seen[key.Label] = true
-		if key.RPID == "" || len(key.CredID) == 0 || len(key.CredID) > 1024 {
+		if key.RPID == "" {
+			return bad("keys.json: key %q: rp_id", key.Label)
+		}
+		if key.Resident {
+			if len(key.CredID) != 0 || len(key.UserID) == 0 || len(key.UserID) > 64 {
+				return bad("keys.json: key %q: a resident key has user_id of 1 to 64 bytes and no cred_id", key.Label)
+			}
+			continue
+		}
+		if len(key.CredID) == 0 || len(key.CredID) > 1024 || len(key.UserID) != 0 {
 			return bad("keys.json: key %q: rp_id or cred_id", key.Label)
 		}
 	}

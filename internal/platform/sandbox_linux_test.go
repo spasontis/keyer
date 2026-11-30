@@ -109,23 +109,43 @@ type sbAuth struct {
 	unlogged    []string
 }
 
-func (a *sbAuth) HMACSecret(ctx context.Context, req fido.AssertRequest) (*secret.Buffer, error) {
+func (a *sbAuth) logged() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.calls++
 	n := a.calls
 	b, _ := os.ReadFile(a.journalPath)
-	logged := bytes.Count(b, []byte(`"event":"`+journal.OpenRequest+`"`)) + bytes.Count(b, []byte(`"event":"`+journal.CheckRequest+`"`))
+	logged := 0
+	for _, ev := range []string{journal.OpenRequest, journal.CheckRequest} {
+		logged += bytes.Count(b, []byte(`"event":"`+ev+`"`))
+	}
 	if logged < n {
 		a.unlogged = append(a.unlogged, fmt.Sprintf("request %d: journal entries %d", n, logged))
 	}
+}
+
+func (a *sbAuth) keep(out *secret.Buffer) {
+	a.mu.Lock()
+	a.outs = append(a.outs, append([]byte(nil), out.Bytes()...))
 	a.mu.Unlock()
+}
+
+func (a *sbAuth) HMACSecret(ctx context.Context, req fido.AssertRequest) (*secret.Buffer, error) {
+	a.logged()
 	out, err := a.e2eAuth.HMACSecret(ctx, req)
 	if err == nil {
-		a.mu.Lock()
-		a.outs = append(a.outs, append([]byte(nil), out.Bytes()...))
-		a.mu.Unlock()
+		a.keep(out)
 	}
 	return out, err
+}
+
+func (a *sbAuth) Discover(ctx context.Context, req fido.DiscoverRequest) (fido.Discovered, error) {
+	a.logged()
+	d, err := a.e2eAuth.Discover(ctx, req)
+	if err == nil {
+		a.keep(d.HMAC)
+	}
+	return d, err
 }
 
 type sbPresence struct {

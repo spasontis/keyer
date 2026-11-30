@@ -219,9 +219,13 @@ func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name str
 	return auth.HMACSecret(tctx, req)
 }
 
+// unwrapFIDO opens M with a key touch. Resident slots go first: one touch
+// covers all of them. Then the credential ID slots, one request each, as
+// before resident slots existed.
 func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool) (*secret.Buffer, *keyslot.Slot, error) {
 	slots := h.SlotsOf(keyslot.KindFIDO2)
-	if len(slots) == 0 {
+	resident := len(h.SlotsOf(keyslot.KindFIDO2RK)) > 0
+	if len(slots) == 0 && !resident {
 		return nil, nil, errors.New("header has no key slots: use --phrase")
 	}
 	if pin {
@@ -235,6 +239,16 @@ func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *
 	}
 	a.promptTouch(ctx, name)
 	var last error = fido.ErrNoCredentials
+	if resident {
+		m, s, err := a.unwrapResident(ctx, j, name, h, auth, pin)
+		if err == nil {
+			return m, s, nil
+		}
+		last = err
+		if !fido.Fallback(err) {
+			return nil, s, err
+		}
+	}
 	for _, s := range slots {
 		out, err := a.requestHMAC(ctx, j, journal.OpenRequest, name, auth, s.Label, fido.AssertRequest{
 			RPID: s.RPID, CredID: s.CredID, Salt: fido.PRFSalt(s.PRFInput), PIN: pin,

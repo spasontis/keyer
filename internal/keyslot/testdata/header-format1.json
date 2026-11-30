@@ -1,0 +1,25 @@
+{
+  "format": 1,
+  "vault_id": "d22sl3kIebK0vNNcJ4yiWg==",
+  "backend": "sparsebundle",
+  "slots": [
+    {
+      "id": "673f3cf1",
+      "kind": "fido2",
+      "label": "key-1",
+      "rp_id": "keyer:",
+      "cred_id": "a2V5LTEtY3JlZA==",
+      "prf_input": "sIcMvn5PgrRfNqvyqemM1tI+jQNuwLsSuCyyOmzZNRk=",
+      "nonce": "UFs7FyjrAlQ9Pa0c",
+      "wrapped": "QI0Y90YFoKtvdv4ola+jaC+T5gJf0u4fDPUlft/nxRh8TLPpU+wmES/JTQErGRho"
+    },
+    {
+      "id": "285d347c",
+      "kind": "phrase",
+      "label": "recovery",
+      "nonce": "TUjUypvToEdvV/ph",
+      "wrapped": "Eb4ZhelYO0gWb9phXOm32PRDJ2oTAzKaZ/0jZ9qjnvKsSmlUFnVX9GzOxCroWWYt"
+    }
+  ],
+  "mac": "UyDikyWlvzPHj80dLbB71mhoCdvQmWLHxPFksZds/I4="
+}

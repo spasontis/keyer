@@ -44,10 +44,7 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 	if err != nil {
 		return err
 	}
-	key, err := pickKey(keys, keyLabel)
-	if err != nil {
-		return err
-	}
+	t := pickTarget(keys, keyLabel)
 	p, err := a.place(l, name, a.P.Backend())
 	if err != nil {
 		return err
@@ -70,7 +67,8 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 		return err
 	}
 	defer m.Destroy()
-	if err := a.addKeySlot(ctx, j, name, auth, h, m, key); err != nil {
+	slot, err := a.addTargetSlot(ctx, j, name, auth, h, m, keys, t)
+	if err != nil {
 		return err
 	}
 	text, entropy, err := keyslot.NewPhrase()
@@ -115,7 +113,7 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 	if ierr != nil {
 		return fmt.Errorf("vault label: %w", ierr)
 	}
-	_ = j.Write(journal.Entry{Event: journal.Init, Place: name, Slot: key.Label, Cred: credTag(key.CredID), Result: journal.ResultOK})
+	_ = j.Write(journal.Entry{Event: journal.Init, Place: name, Slot: slot.Label, Cred: slotTag(slot), Result: journal.ResultOK})
 
 	fmt.Fprintf(a.Out, "Recovery phrase for vault %s. Write it on paper and keep it off this machine; it is not shown again:\n\n    ", name)
 	_, _ = a.Out.Write(text.Bytes())
@@ -123,43 +121,50 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 	return nil
 }
 
-func pickKey(keys *config.KeyList, label string) (*config.Key, error) {
-	if len(keys.Keys) == 0 {
-		return nil, errors.New("no keys: run keyer key add <label> first")
+// slotTag is the journal name of the credential behind a key slot.
+func slotTag(s *keyslot.Slot) string {
+	if s.Kind == keyslot.KindFIDO2RK {
+		return userTag(s.UserID)
 	}
-	if label == "" {
-		return &keys.Keys[0], nil
-	}
-	k, ok := keys.Key(label)
-	if !ok {
-		return nil, fmt.Errorf("key %q not in the key list", label)
-	}
-	return k, nil
+	return credTag(s.CredID)
 }
 
-// addKeySlot requests the hmac-secret output of the new key with a new PRF
-// input and wraps M with it.
-func (a *App) addKeySlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, key *config.Key) error {
+// addTargetSlot adds the slot of a resident or a non-resident key.
+func (a *App) addTargetSlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, keys *config.KeyList, t target) (*keyslot.Slot, error) {
+	if t.legacy != nil {
+		return a.addKeySlot(ctx, j, name, auth, h, m, t.legacy)
+	}
+	return a.addResidentSlot(ctx, j, name, auth, h, m, keys, t)
+}
+
+// addKeySlot requests the hmac-secret output of the new non-resident key
+// with a new PRF input and wraps M with it.
+func (a *App) addKeySlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, key *config.Key) (*keyslot.Slot, error) {
 	if key.RPID != keyslot.RPID {
-		return fmt.Errorf("key %q: rp_id %q, expected %q", key.Label, key.RPID, keyslot.RPID)
+		return nil, fmt.Errorf("key %q: rp_id %q, expected %q", key.Label, key.RPID, keyslot.RPID)
 	}
 	in, err := keyslot.NewPRFInput()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	a.say("Touch key \"%s\"", key.Label)
 	out, err := a.requestHMAC(ctx, j, journal.OpenRequest, name, auth, key.Label, fido.AssertRequest{
 		RPID: key.RPID, CredID: key.CredID, Salt: fido.PRFSalt(in),
 	})
 	if err != nil {
-		return fmt.Errorf("key %q: %w", key.Label, err)
+		return nil, fmt.Errorf("key %q: %w", key.Label, err)
 	}
 	defer out.Destroy()
-	_, err = h.AddFIDO2(m, key.Label, key.CredID, in, out)
-	return err
+	return h.AddFIDO2(m, key.Label, key.CredID, in, out)
 }
 
-// KeyAdd implements keyer key add <label>: a credential on the inserted key.
+// KeyAdd implements keyer key add <label>: a resident credential on the
+// inserted key. Before creating it, a probe assertion checks that the key
+// holds no Keyer credential yet: with credProtect=uv-required the key
+// reveals one only after user verification, so the probe costs a touch, but
+// it needs no PIN in Keyer (credential management would). A second
+// credential is refused rather than created: the vaults and OpenPGP keys
+// derived from the first one would then depend on which one answers.
 func (a *App) KeyAdd(ctx context.Context, label string) error {
 	if err := keyslot.ValidLabel(label); err != nil {
 		return err
@@ -187,25 +192,54 @@ func (a *App) KeyAdd(ctx context.Context, label string) error {
 	if err != nil {
 		return err
 	}
+	devs, err := auth.Devices(ctx)
+	if err != nil {
+		return err
+	}
+	switch len(devs) {
+	case 0:
+		return fido.ErrNoDevice
+	case 1:
+	default:
+		return errors.New("more than one key inserted: leave one")
+	}
+	a.say("Touch key: checking that it holds no Keyer credential yet")
+	// The probe is journaled as a check: it reads, it writes nothing to the key.
+	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, label, fido.PRFSalt(ProbeInput), false)
+	switch {
+	case err == nil:
+		d.HMAC.Destroy()
+		tag := userTag(d.UserID)
+		if k, ok := keys.ByUserID(d.UserID); ok {
+			tag = fmt.Sprintf("%s, %q in the key list", tag, k.Label)
+		}
+		return fmt.Errorf("the key already holds a Keyer credential (user %s): nothing created", tag)
+	case errors.Is(err, fido.ErrManyCredentials):
+		return err
+	case !errors.Is(err, fido.ErrNoCredentials):
+		return fmt.Errorf("probe for an existing credential: %w", err)
+	}
+	// A random user ID: a resident credential with the same rp_id and user
+	// ID replaces the earlier one, so a fixed ID would let a repeated key
+	// add destroy the credential silently.
 	uid := make([]byte, 16)
 	if _, err := io.ReadFull(rand.Reader, uid); err != nil {
 		return err
 	}
-	if err := j.Write(journal.Entry{Event: journal.KeyAdd, Slot: label}); err != nil {
+	if err := j.Write(journal.Entry{Event: journal.KeyAdd, Slot: label, Cred: userTag(uid)}); err != nil {
 		return fmt.Errorf("journal: %w", err)
 	}
 	a.say("Touch key: creating credential \"%s\"", label)
 	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
 	defer cancel()
-	cred, err := auth.MakeCredential(tctx, fido.CredentialRequest{RPID: keyslot.RPID, UserName: "keyer", UserID: uid})
-	if err != nil {
+	if _, err := auth.MakeCredential(tctx, fido.CredentialRequest{RPID: keyslot.RPID, UserName: "keyer", UserID: uid, Resident: true}); err != nil {
 		return err
 	}
-	keys.Keys = append(keys.Keys, config.Key{Label: label, RPID: keyslot.RPID, CredID: cred.ID})
+	keys.Keys = append(keys.Keys, config.Key{Label: label, RPID: keyslot.RPID, Resident: true, UserID: uid})
 	if err := config.SaveKeyList(l.Keys(), keys); err != nil {
-		return err
+		return fmt.Errorf("credential created on the key, label not saved: %w", err)
 	}
-	_ = j.Write(journal.Entry{Event: journal.KeyAdd, Slot: label, Cred: credTag(cred.ID), Result: journal.ResultOK})
-	a.say("ok: key \"%s\" written to %s", label, l.Keys())
+	_ = j.Write(journal.Entry{Event: journal.KeyAdd, Slot: label, Cred: userTag(uid), Result: journal.ResultOK})
+	a.say("ok: resident credential \"%s\" created on the key (user %s); other machines find it on the key, %s only names it", label, userTag(uid), l.Keys())
 	return nil
 }

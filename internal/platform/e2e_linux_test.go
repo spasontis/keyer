@@ -73,6 +73,7 @@ echo "$(basename "$0") $*" >> "$D/log"
 type e2eAuth struct {
 	mu    sync.Mutex
 	creds map[string]bool
+	uid   []byte // user ID of the resident credential; nil means none
 	n     int
 }
 
@@ -91,9 +92,24 @@ func (a *e2eAuth) HMACSecret(_ context.Context, req fido.AssertRequest) (*secret
 	m.Write(req.Salt[:])
 	return secret.Take(m.Sum(nil)), nil
 }
-func (a *e2eAuth) MakeCredential(context.Context, fido.CredentialRequest) (fido.Credential, error) {
+func (a *e2eAuth) Discover(_ context.Context, req fido.DiscoverRequest) (fido.Discovered, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.uid == nil {
+		return fido.Discovered{}, fido.ErrNoCredentials
+	}
+	m := hmac.New(sha256.New, []byte("device e2e"))
+	m.Write(a.uid)
+	m.Write(req.Salt[:])
+	return fido.Discovered{UserID: append([]byte(nil), a.uid...), HMAC: secret.Take(m.Sum(nil))}, nil
+}
+func (a *e2eAuth) MakeCredential(_ context.Context, req fido.CredentialRequest) (fido.Credential, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if req.Resident {
+		a.uid = append([]byte(nil), req.UserID...)
+		return fido.Credential{ID: []byte("rk-e2e")}, nil
+	}
 	a.n++
 	id := fmt.Sprintf("cred-e2e-%d", a.n)
 	if a.creds == nil {

@@ -1,0 +1,189 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/spasontis/keyer/internal/config"
+	"github.com/spasontis/keyer/internal/fido"
+	"github.com/spasontis/keyer/internal/journal"
+	"github.com/spasontis/keyer/internal/keyslot"
+	"github.com/spasontis/keyer/internal/secret"
+)
+
+// ProbeInput is the PRF input of the check that key add runs before
+// creating a resident credential. Its output is discarded; the input only
+// keeps the probe apart from slot, check and OpenPGP salts.
+var ProbeInput = []byte("keyer/probe/v1")
+
+// ResidentSlot is the journal slot name of a request to a resident
+// credential before the key has answered: which slot it opens is known only
+// from the user ID in the response.
+const ResidentSlot = "resident"
+
+// errNotEnrolled wraps ErrNoCredentials: the inserted key answered, but no
+// slot of the vault names its user ID. Fallback treats it like a key
+// without the credential, so the next slot or device is tried.
+var errNotEnrolled = fmt.Errorf("%w: the inserted key has no slot in this vault", fido.ErrNoCredentials)
+
+// userTag is the journal and message name of a resident credential: the
+// first 8 hex characters of SHA-256 of the user ID, as credTag does for a
+// credential ID.
+func userTag(uid []byte) string { return config.CredTag(uid) }
+
+// target is the key a new slot is made for.
+type target struct {
+	// legacy is a non-resident credential from keys.json; nil means the
+	// resident credential of the inserted key.
+	legacy *config.Key
+	// label is the slot label; empty means the keys.json label of the user
+	// ID or key-<tag>.
+	label string
+	// userID is the user ID that keys.json gives the label; the inserted key
+	// must answer with it.
+	userID []byte
+}
+
+// pickTarget chooses between a credential ID from keys.json and the
+// resident credential of the inserted key. A label of a non-resident key
+// keeps the earlier path; with no label, a key list of only non-resident
+// keys keeps it too, so existing setups behave as before. Everything else
+// goes to the resident credential, which needs no keys.json at all.
+func pickTarget(keys *config.KeyList, label string) target {
+	if label == "" {
+		resident := false
+		for _, k := range keys.Keys {
+			resident = resident || k.Resident
+		}
+		if len(keys.Keys) > 0 && !resident {
+			return target{legacy: &keys.Keys[0], label: keys.Keys[0].Label}
+		}
+		return target{}
+	}
+	k, ok := keys.Key(label)
+	switch {
+	case !ok:
+		return target{label: label}
+	case k.Resident:
+		return target{label: label, userID: k.UserID}
+	default:
+		return target{legacy: k, label: label}
+	}
+}
+
+// requestResident writes the request to the journal with fsync and only then
+// queries the key, as requestHMAC does.
+func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, salt [32]byte, pin bool) (fido.Discovered, error) {
+	if label == "" {
+		label = ResidentSlot
+	}
+	if err := j.Write(journal.Entry{Event: event, Place: name, Slot: label}); err != nil {
+		return fido.Discovered{}, fmt.Errorf("journal: %w; key not queried", err)
+	}
+	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
+	defer cancel()
+	return auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin})
+}
+
+// unwrapResident opens M with the one touch that all resident slots share:
+// the salt is common, the user ID in the response picks the slot, and
+// AES-GCM confirms it.
+func (a *App) unwrapResident(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, auth fido.Authenticator, pin bool) (*secret.Buffer, *keyslot.Slot, error) {
+	rk := h.SlotsOf(keyslot.KindFIDO2RK)
+	if len(rk) == 0 {
+		return nil, nil, fido.ErrNoCredentials
+	}
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, "", fido.PRFSalt(rk[0].PRFInput), pin)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer d.HMAC.Destroy()
+	s, ok := h.SlotByUserID(d.UserID)
+	if !ok {
+		return nil, nil, errNotEnrolled
+	}
+	m, err := h.Unwrap(s.ID, d.HMAC)
+	return m, s, err
+}
+
+// addResidentSlot asks the resident credential of the inserted key for the
+// output with the vault's resident salt and wraps M with it.
+func (a *App) addResidentSlot(ctx context.Context, j journal.Writer, name string, auth fido.Authenticator, h *keyslot.Header, m *secret.Buffer, keys *config.KeyList, t target) (*keyslot.Slot, error) {
+	if t.label != "" {
+		if err := keyslot.ValidLabel(t.label); err != nil {
+			return nil, err
+		}
+		if _, dup := h.Slot(t.label); dup {
+			return nil, fmt.Errorf("slot %q already exists", t.label)
+		}
+	}
+	in, err := h.ResidentPRFInput()
+	if err != nil {
+		return nil, err
+	}
+	if t.label != "" {
+		a.say("Touch key \"%s\"", t.label)
+	} else {
+		a.say("Touch key")
+	}
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), false)
+	if errors.Is(err, fido.ErrNoCredentials) {
+		return nil, fmt.Errorf("%w: run keyer key add <label> with this key first", err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer d.HMAC.Destroy()
+	if t.userID != nil && string(t.userID) != string(d.UserID) {
+		return nil, fmt.Errorf("the inserted key is not %q (user %s, expected %s)", t.label, userTag(d.UserID), userTag(t.userID))
+	}
+	if s, dup := h.SlotByUserID(d.UserID); dup {
+		return nil, fmt.Errorf("the inserted key already has slot %q in this vault", s.Label)
+	}
+	label := t.label
+	if label == "" {
+		if k, ok := keys.ByUserID(d.UserID); ok {
+			label = k.Label
+		} else {
+			label = "key-" + userTag(d.UserID)
+		}
+	}
+	return h.AddFIDO2RK(m, label, d.UserID, in, d.HMAC)
+}
+
+// swapPoll is the device poll interval while waiting for a key swap.
+const swapPoll = 200 * time.Millisecond
+
+// waitSwap waits until exactly one key is inserted. After a key touch
+// (swapped=false) it also waits for the inserted set to change first:
+// without credential IDs, asking the key that just unwrapped M would cost
+// a touch and answer with an enrolled user ID.
+func (a *App) waitSwap(ctx context.Context, auth fido.Authenticator, label string, swapped bool) error {
+	deadline := time.Now().Add(a.touchTimeout())
+	said := false
+	for {
+		devs, err := auth.Devices(ctx)
+		if err != nil {
+			return err
+		}
+		if len(devs) != 1 {
+			swapped = true
+		} else if swapped {
+			return nil
+		}
+		if !said {
+			a.say("Leave only key \"%s\" inserted", label)
+			said = true
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: key %q not inserted alone in time", fido.ErrTimeout, label)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(swapPoll):
+		}
+	}
+}

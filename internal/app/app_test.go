@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -41,15 +42,61 @@ var fakeDir = func() string {
 func fk(name string) string { return filepath.Join(fakeDir, name) }
 
 // fakeAuth provides fake keys: hmac-secret output = HMAC(device key,
-// cred_id || salt). A credential answers only on its own device.
+// cred_id || salt), for a resident credential HMAC(device key, user_id ||
+// salt). A credential answers only on its own device.
 type fakeAuth struct {
 	mu       sync.Mutex
-	inserted map[string]bool   // device inserted
-	creds    map[string]string // cred_id -> device
+	inserted map[string]bool     // device inserted
+	creds    map[string]string   // cred_id -> device
+	rks      map[string][][]byte // device -> user IDs of resident credentials
 	calls    int
 	n        int
 	// before is called before the assertion: journal check.
 	before func()
+	// afterDiscover is called after a resident assertion, outside the lock:
+	// a key swap in the middle of slot add.
+	afterDiscover func()
+}
+
+func (f *fakeAuth) Discover(_ context.Context, req fido.DiscoverRequest) (fido.Discovered, error) {
+	if f.before != nil {
+		f.before()
+	}
+	d, err := f.discover(req)
+	if f.afterDiscover != nil {
+		f.afterDiscover()
+	}
+	return d, err
+}
+
+func (f *fakeAuth) discover(req fido.DiscoverRequest) (fido.Discovered, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	var devs []string
+	for d, in := range f.inserted {
+		if in {
+			devs = append(devs, d)
+		}
+	}
+	if len(devs) == 0 {
+		return fido.Discovered{}, fido.ErrNoDevice
+	}
+	sort.Strings(devs)
+	for _, dev := range devs {
+		uids := f.rks[dev]
+		switch {
+		case len(uids) == 0:
+			continue
+		case len(uids) > 1:
+			return fido.Discovered{}, fido.ErrManyCredentials
+		}
+		m := hmac.New(sha256.New, []byte("device "+dev))
+		m.Write(uids[0])
+		m.Write(req.Salt[:])
+		return fido.Discovered{UserID: append([]byte(nil), uids[0]...), HMAC: secret.Take(m.Sum(nil)), Device: fido.Device{Path: dev}}, nil
+	}
+	return fido.Discovered{}, fido.ErrNoCredentials
 }
 
 func (f *fakeAuth) Name() string { return "fake" }
@@ -108,6 +155,13 @@ func (f *fakeAuth) MakeCredential(_ context.Context, req fido.CredentialRequest)
 		return fido.Credential{}, fido.ErrNoDevice
 	}
 	f.n++
+	if req.Resident {
+		if f.rks == nil {
+			f.rks = map[string][][]byte{}
+		}
+		f.rks[dev] = append(f.rks[dev], append([]byte(nil), req.UserID...))
+		return fido.Credential{ID: []byte(fmt.Sprintf("rk-%d-%s", f.n, dev))}, nil
+	}
 	id := fmt.Sprintf("cred-%d-%s", f.n, dev)
 	if f.creds == nil {
 		f.creds = map[string]string{}
@@ -350,9 +404,14 @@ func TestFullFlow(t *testing.T) {
 	settings := fmt.Sprintf(`{"format":1,"clients":[{"name":"c","exec":[%q]}],"ssh":{"control_dir":%q}}`, fk("c"), filepath.Join(mnt, "..", "cm"))
 	e.must(os.WriteFile(vault.SettingsPath(mnt), []byte(settings), 0o600))
 
-	// Second key: both inserted, key-1 unwraps M, the new slot is key-2.
+	// Second key: both inserted, key-1 unwraps M; key-1 is then removed and
+	// the new slot is key-2. A resident credential has no ID to skip the
+	// enrolled key by, so slot add waits until the new key is alone.
 	e.p.auth.insert("dev1", "dev2")
+	var once sync.Once
+	e.p.auth.afterDiscover = func() { once.Do(func() { e.p.auth.insert("dev2") }) }
 	e.must(e.a.Enroll(ctx, "sessions", "key-2", false))
+	e.p.auth.afterDiscover = nil
 
 	e.must(e.a.Close(ctx, "sessions"))
 	if e.state("sessions") != vault.StateClosed {

@@ -30,10 +30,15 @@ func (a *App) unlockMaster(ctx context.Context, j journal.Writer, name string, h
 // SlotAdd implements keyer slot add <place> <label>: M is unwrapped by a
 // touch of an already enrolled key (or by the phrase), then the new key is
 // touched. The new key can be inserted after the first touch: the wait lasts
-// up to TouchTimeout.
+// up to TouchTimeout. A label of a non-resident key in keys.json adds a
+// credential ID slot; any other label adds a resident slot for the key that
+// is inserted alone after the first touch.
 func (a *App) SlotAdd(ctx context.Context, name, keyLabel string, phrase bool) error {
 	if err := a.P.Harden(); err != nil {
 		return fmt.Errorf("process hardening: %w", err)
+	}
+	if err := keyslot.ValidLabel(keyLabel); err != nil {
+		return err
 	}
 	l, err := a.layout()
 	if err != nil {
@@ -43,10 +48,7 @@ func (a *App) SlotAdd(ctx context.Context, name, keyLabel string, phrase bool) e
 	if err != nil {
 		return err
 	}
-	key, ok := keys.Key(keyLabel)
-	if !ok {
-		return fmt.Errorf("key %q not in the key list: keyer key add %s", keyLabel, keyLabel)
-	}
+	t := pickTarget(keys, keyLabel)
 	p, h, err := a.placeWithHeader(l, name)
 	if err != nil {
 		return err
@@ -59,27 +61,41 @@ func (a *App) SlotAdd(ctx context.Context, name, keyLabel string, phrase bool) e
 		return err
 	}
 	defer closeJ()
+	auth, err := a.authenticator(keys)
+	if err != nil {
+		return err
+	}
+	// Two keys inserted before the first touch: the enrolled one and the
+	// new one. Removing the enrolled one is then the swap waitSwap waits for.
+	swapped := phrase
+	if devs, err := auth.Devices(ctx); err == nil && len(devs) != 1 {
+		swapped = true
+	}
 	m, err := a.unlockMaster(ctx, j, name, h, phrase)
 	if err != nil {
 		return err
 	}
 	defer m.Destroy()
-	auth, err := a.authenticator(keys)
-	if err != nil {
-		return err
-	}
-	deadline := time.Now().Add(a.touchTimeout())
-	for {
-		err = a.addKeySlot(ctx, j, name, auth, h, m, key)
-		if err == nil || !fido.Fallback(err) || time.Now().After(deadline) {
-			break
+	var slot *keyslot.Slot
+	if t.legacy != nil {
+		deadline := time.Now().Add(a.touchTimeout())
+		for {
+			slot, err = a.addKeySlot(ctx, j, name, auth, h, m, t.legacy)
+			if err == nil || !fido.Fallback(err) || time.Now().After(deadline) {
+				break
+			}
+			a.say("Insert key \"%s\"", keyLabel)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
 		}
-		a.say("Insert key \"%s\"", keyLabel)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
+	} else {
+		if err := a.waitSwap(ctx, auth, keyLabel, swapped); err != nil {
+			return err
 		}
+		slot, err = a.addResidentSlot(ctx, j, name, auth, h, m, keys, t)
 	}
 	if err != nil {
 		return err
@@ -90,8 +106,8 @@ func (a *App) SlotAdd(ctx context.Context, name, keyLabel string, phrase bool) e
 	if err := keyslot.WriteHeader(p.spec.HeaderPath(), h); err != nil {
 		return err
 	}
-	_ = j.Write(journal.Entry{Event: journal.SlotChange, Place: name, Slot: keyLabel, Cred: credTag(key.CredID), Result: journal.ResultOK, Detail: "add"})
-	a.say("ok: slot \"%s\" added; update the off-machine copy of %s", keyLabel, p.spec.HeaderPath())
+	_ = j.Write(journal.Entry{Event: journal.SlotChange, Place: name, Slot: slot.Label, Cred: slotTag(slot), Result: journal.ResultOK, Detail: "add"})
+	a.say("ok: slot \"%s\" added; update the off-machine copy of %s", slot.Label, p.spec.HeaderPath())
 	return nil
 }
 

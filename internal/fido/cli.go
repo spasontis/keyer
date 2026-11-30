@@ -320,6 +320,107 @@ func (c *CLI) assertOne(ctx context.Context, dev string, req AssertRequest) (*se
 	return res, nil
 }
 
+// DiscoverArgs returns the fido2-assert arguments for a resident credential:
+// AssertArgs with -r, so the tool expects no credential ID and prints the
+// user ID of each assertion.
+func DiscoverArgs(dev string, pin bool) []string {
+	args := AssertArgs(dev, pin)
+	return append([]string{args[0], "-r"}, args[1:]...)
+}
+
+// discoverLines is the fido2-assert -r -h output of one assertion: cdh,
+// rp_id, authdata, signature, user ID, hmac-secret.
+const discoverLines = 6
+
+// Discover tries devices in turn; a key without the resident credential is
+// skipped.
+func (c *CLI) Discover(ctx context.Context, req DiscoverRequest) (Discovered, error) {
+	if err := validRPID(req.RPID); err != nil {
+		return Discovered{}, err
+	}
+	devs, err := c.Devices(ctx)
+	if err != nil {
+		return Discovered{}, err
+	}
+	if len(devs) == 0 {
+		return Discovered{}, ErrNoDevice
+	}
+	last := error(ErrNoDevice)
+	for _, d := range devs {
+		out, err := c.discoverOne(ctx, d, req)
+		if err == nil {
+			return out, nil
+		}
+		last = err
+		if !Fallback(err) {
+			return Discovered{}, err
+		}
+	}
+	return Discovered{}, last
+}
+
+func (c *CLI) discoverOne(ctx context.Context, d Device, req DiscoverRequest) (Discovered, error) {
+	var cdh [32]byte
+	if _, err := io.ReadFull(rand.Reader, cdh[:]); err != nil {
+		return Discovered{}, err
+	}
+	if len(req.RPID) > 256 {
+		return Discovered{}, errors.New("rp_id longer than 256 bytes")
+	}
+	in, err := secret.NewLocked(4096)
+	if err != nil {
+		return Discovered{}, err
+	}
+	defer in.Destroy()
+	w := in.Bytes()[:0]
+	w = appendB64(w, cdh[:])
+	w = append(w, req.RPID...)
+	w = append(w, '\n')
+	w = appendB64(w, req.Salt[:])
+
+	var res Discovered
+	err = c.run(ctx, c.AssertPath, DiscoverArgs(d.Path, req.PIN), w, func(lines [][]byte) error {
+		var perr error
+		res, perr = parseDiscover(lines, req.RPID)
+		return perr
+	})
+	secret.Wipe(w)
+	if err != nil {
+		return Discovered{}, err
+	}
+	res.Device = d
+	return res, nil
+}
+
+// parseDiscover parses fido2-assert -r -h output. More than one assertion
+// is refused, not resolved: which credential answers would depend on the
+// order the key keeps them in.
+func parseDiscover(lines [][]byte, rpid string) (Discovered, error) {
+	if len(lines) == 0 || len(lines)%discoverLines != 0 {
+		return Discovered{}, fmt.Errorf("%w: %d lines, expected %d per assertion", ErrProtocol, len(lines), discoverLines)
+	}
+	if len(lines) > discoverLines {
+		return Discovered{}, ErrManyCredentials
+	}
+	if string(lines[1]) != rpid {
+		return Discovered{}, fmt.Errorf("%w: rp_id in response differs", ErrProtocol)
+	}
+	uid, err := base64.StdEncoding.DecodeString(string(lines[4]))
+	if err != nil || len(uid) == 0 || len(uid) > MaxUserID {
+		return Discovered{}, fmt.Errorf("%w: user ID is empty or longer than %d bytes", ErrProtocol, MaxUserID)
+	}
+	buf := secret.New(base64.StdEncoding.DecodedLen(len(lines[5])))
+	n, err := base64.StdEncoding.Decode(buf.Bytes(), lines[5])
+	if err != nil || n != 32 {
+		buf.Destroy()
+		return Discovered{}, fmt.Errorf("%w: hmac-secret is not 32 bytes", ErrProtocol)
+	}
+	out := secret.New(32)
+	copy(out.Bytes(), buf.Bytes()[:32])
+	buf.Destroy()
+	return Discovered{UserID: uid, HMAC: out}, nil
+}
+
 func appendB64(dst, src []byte) []byte {
 	n := base64.StdEncoding.EncodedLen(len(src))
 	start := len(dst)
@@ -335,9 +436,13 @@ func appendB64(dst, src []byte) []byte {
 }
 
 // CredArgs returns the fido2-cred arguments: hmac-secret, credProtect=uv-required (3),
-// user verification, non-resident credential.
-func CredArgs(dev string) []string {
-	return []string{"-M", "-h", "-v", "-c", "3", dev, "es256"}
+// user verification; -r for a resident credential.
+func CredArgs(dev string, resident bool) []string {
+	args := []string{"-M", "-h"}
+	if resident {
+		args = append(args, "-r")
+	}
+	return append(args, "-v", "-c", "3", dev, "es256")
 }
 
 // MakeCredential creates a credential on the only inserted key.
@@ -345,7 +450,7 @@ func (c *CLI) MakeCredential(ctx context.Context, req CredentialRequest) (Creden
 	if err := validRPID(req.RPID); err != nil {
 		return Credential{}, err
 	}
-	if req.UserName == "" || strings.ContainsAny(req.UserName, "\n\x00") || len(req.UserID) == 0 {
+	if req.UserName == "" || strings.ContainsAny(req.UserName, "\n\x00") || len(req.UserID) == 0 || len(req.UserID) > MaxUserID {
 		return Credential{}, errors.New("invalid user name or user ID")
 	}
 	devs, err := c.Devices(ctx)
@@ -368,7 +473,7 @@ func (c *CLI) MakeCredential(ctx context.Context, req CredentialRequest) (Creden
 	in = append(in, req.RPID+"\n"+req.UserName+"\n"...)
 	in = appendB64(in, req.UserID)
 	var cred Credential
-	err = c.run(ctx, c.CredPath, CredArgs(devs[0].Path), in, func(lines [][]byte) error {
+	err = c.run(ctx, c.CredPath, CredArgs(devs[0].Path, req.Resident), in, func(lines [][]byte) error {
 		if len(lines) < 6 {
 			return fmt.Errorf("%w: %d lines, expected at least 6", ErrProtocol, len(lines))
 		}
