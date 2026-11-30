@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/spasontis/keyer/internal/app"
@@ -42,6 +44,11 @@ const usage = `keyer — key-bound session vaults
   keyer gpg close <place>                    stop that gpg-agent and remove its GnuPG home
   keyer watch                                key removal watcher, max_open and idle_close timers
   keyer status                               vault and watcher state
+  keyer requests [--json]                    touch requests for the request panel, a line per
+                                             change, until interrupted
+  keyer askpass [<prompt>]                   SSH_ASKPASS for a FIDO key touch (also run as
+                                             keyer-askpass): shows the request and its result
+                                             in the request panel; refuses other questions
 
 Exit codes: 0 success (for open: the vault is open), 1 error or refusal,
 2 invalid arguments.
@@ -58,7 +65,7 @@ func main() {
 	// handler it would end the process without cleanup, and open would leave
 	// the empty mount point at mode 0700.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	err := dispatch(ctx, app.New(platform.Current()), os.Args[1:], os.Stderr)
+	err := dispatch(ctx, app.New(platform.Current()), args(os.Args), os.Stderr)
 	stop()
 	switch {
 	case err == nil:
@@ -69,6 +76,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// args returns the command line. SSH_ASKPASS takes a program without
+// arguments, so keyer run as keyer-askpass is keyer askpass.
+func args(argv []string) []string {
+	name := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
+	if name == "keyer-askpass" {
+		return append([]string{"askpass"}, argv[1:]...)
+	}
+	return argv[1:]
 }
 
 // flags separates the allowed flags from positional arguments. A flag with
@@ -194,6 +211,22 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 			return errUsage
 		}
 		return a.Status(ctx)
+	case "requests":
+		pos, b, _, err := flags(rest, []string{"--json"}, nil)
+		if err != nil || len(pos) != 0 {
+			return errUsage
+		}
+		return a.Requests(ctx, b["--json"])
+	case "askpass":
+		// The prompt comes from ssh as is: no flag parsing.
+		if len(rest) > 1 {
+			return errUsage
+		}
+		prompt := ""
+		if len(rest) == 1 {
+			prompt = rest[0]
+		}
+		return a.Askpass(ctx, prompt)
 	case "help", "-h", "--help":
 		fmt.Fprint(stderr, usage)
 		return nil

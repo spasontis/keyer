@@ -42,6 +42,10 @@ func (l Layout) Validate() error {
 // Journal returns the journal path.
 func (l Layout) Journal() string { return filepath.Join(l.State, "journal.log") }
 
+// UVRetries is the highest fingerprint attempts count seen per key model,
+// for keyer askpass.
+func (l Layout) UVRetries() string { return filepath.Join(l.State, "uv-retries.json") }
+
 // Socket returns the watcher socket path.
 func (l Layout) Socket() string { return filepath.Join(l.Run, "watch.sock") }
 

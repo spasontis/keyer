@@ -96,8 +96,9 @@ func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GP
 	if prompt == "" {
 		prompt = "OpenPGP key"
 	}
-	a.promptTouch(ctx, prompt)
+	done := a.promptTouch(ctx, prompt)
 	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), o.PIN, nil)
+	done(err)
 	err = pinHint(err, o.PIN, "keyer gpg ...")
 	if err != nil {
 		return nil, "", err

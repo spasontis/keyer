@@ -2,6 +2,7 @@ package fido
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -450,5 +451,17 @@ func TestCLIMakeResident(t *testing.T) {
 	}
 	if _, err := cli.MakeCredential(ctx(t), CredentialRequest{RPID: "keyer:", UserName: "keyer", UserID: make([]byte, MaxUserID+1), Resident: true}); err == nil {
 		t.Fatal("user ID above 64 bytes accepted")
+	}
+}
+
+func TestParseCounters(t *testing.T) {
+	out := "proto: 0x02\noptions: rk, up, uv, alwaysUv\npin retries: 8\nuv retries: 3\nplatform uv attempt(s): 3\nuv count since last pin: 7\n"
+	c := ParseCounters(bytes.Split([]byte(out), []byte("\n")))
+	if c.UVRetries != 3 {
+		t.Fatalf("%+v", c)
+	}
+	c = ParseCounters([][]byte{[]byte("pin retries: 8")})
+	if c.UVRetries != -1 {
+		t.Fatalf("%+v", c)
 	}
 }

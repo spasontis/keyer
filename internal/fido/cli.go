@@ -490,3 +490,54 @@ func (c *CLI) MakeCredential(ctx context.Context, req CredentialRequest) (Creden
 	})
 	return cred, err
 }
+
+// Counters are the fingerprint counters of a key, read with fido2-token -I
+// without a touch.
+type Counters struct {
+	Device Device
+	// UVRetries is the fingerprint attempts left: a miss lowers it, a
+	// success restores the key maximum. -1 when the key does not report it.
+	UVRetries int
+}
+
+// ParseCounters reads the counters from fido2-token -I output.
+func ParseCounters(lines [][]byte) Counters {
+	c := Counters{UVRetries: -1}
+	for _, l := range lines {
+		k, v, ok := strings.Cut(string(l), ":")
+		if !ok || strings.TrimSpace(k) != "uv retries" {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.UVRetries = n
+		}
+	}
+	return c
+}
+
+// Counters reads the counters of every listed key.
+func (c *CLI) Counters(ctx context.Context) ([]Counters, error) {
+	devs, err := c.Devices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Counters
+	for _, d := range devs {
+		var k Counters
+		err := c.run(ctx, c.TokenPath, []string{"-I", d.Path}, nil, func(lines [][]byte) error {
+			k = ParseCounters(lines)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		k.Device = d
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+// CounterReader is a backend that reads the counters (the libfido2 tools).
+type CounterReader interface {
+	Counters(ctx context.Context) ([]Counters, error)
+}

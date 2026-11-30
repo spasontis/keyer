@@ -25,6 +25,9 @@ func TestDispatchUsage(t *testing.T) {
 		{"slot", "move", "a", "b"},
 		{"key", "remove", "a"},
 		{"key", "add"},
+		{"requests", "x"},
+		{"requests", "--follow"},
+		{"askpass", "a", "b"},
 		{"key", "add", "a", "b"},
 		{"key", "add", "a", "--phrase"},
 		{"init", "a", "--phrase"},
@@ -55,5 +58,18 @@ func TestDispatchUsage(t *testing.T) {
 		if err := dispatch(context.Background(), a, args, &bytes.Buffer{}); errors.Is(err, errUsage) || err == nil {
 			t.Errorf("%q: %v", args, err)
 		}
+	}
+}
+
+func TestArgsAskpassName(t *testing.T) {
+	got := args([]string{"/home/u/.local/bin/keyer-askpass", "Confirm user presence"})
+	if len(got) != 2 || got[0] != "askpass" || got[1] != "Confirm user presence" {
+		t.Fatalf("%q", got)
+	}
+	if got := args([]string{"keyer-askpass.exe"}); len(got) != 1 || got[0] != "askpass" {
+		t.Fatalf("%q", got)
+	}
+	if got := args([]string{"keyer", "status"}); len(got) != 1 || got[0] != "status" {
+		t.Fatalf("%q", got)
 	}
 }

@@ -195,9 +195,10 @@ Places are opened when a program needs them, not all up front.
   contain `/`, so the form is unambiguous.
 - Exit codes of all commands: 0 success (for `open`: the vault is open),
   1 error or refusal, 2 invalid arguments.
-- Touch prompt: `Touch key (<place>)` on stderr. When stdin, stdout or
-  stderr is not a terminal (desktop launcher, script), the prompt also goes
-  to a notification: Linux — `notify-send` from the system directories
+- Touch prompt: `Touch key (<place>)` on stderr, and a request in the
+  request panel (§3.6). When stdin, stdout or stderr is not a terminal
+  (desktop launcher, script, agent) and no panel shows the request, the
+  prompt also goes to a notification: Linux — `notify-send` from the system directories
   (package libnotify-bin), none if absent, the key LED blinks anyway;
   macOS — `osascript -e 'display notification ...'`; Windows — none,
   `webauthn.dll` shows its own system dialog. The text is `<place>: touch
@@ -207,6 +208,55 @@ Places are opened when a program needs them, not all up front.
   (§8); a client started by it inherits `RLIMIT_CORE=0` on Linux and macOS.
 - Launcher examples with placeholder paths: `contrib/linux/keyer-telegram.desktop`,
   `contrib/darwin/keyer-run-telegram.sh`.
+
+### 3.6. Request panel
+
+A touch request is visible outside the terminal that started it, with its
+result: an agent waiting for a touch otherwise shows nothing but the key
+LED, and `ssh` prints its touch prompt only to a terminal.
+
+- **Bus.** The watcher keeps touch requests in memory (`internal/asks`):
+  ID, subject (place or SSH host), source (`agent`, `terminal` or
+  `process` with the working directory name), state. Operations on the
+  watcher socket: `ask` registers a pending request and returns its ID and
+  the number of connected panels, `ask-state` updates it, `follow` streams
+  the pending requests and then every change. States: `pending`, `miss`
+  (fingerprint not recognized, the key waits again), and the final `ok`,
+  `failed`, `timeout`, `pin` (fingerprint blocked or a PIN asked), `expired`
+  (no update for 2 min: the requester was killed). At most 32 pending; a
+  panel that falls 64 changes behind is dropped and reconnects. Texts are
+  cut to 96 bytes of printable characters. Names only: no secrets, no
+  settings data. The source is the requester's own word: any process of the
+  user can write anything there.
+- **Requesters.** `keyer open`, `keyer run` and `keyer gpg open` register
+  the request before the key request and report each fingerprint miss and
+  the result. A failure to reach the watcher drops the panel, not the open.
+- **`keyer askpass`** (or the same binary named `keyer-askpass`) is
+  `SSH_ASKPASS` for a FIDO key touch, set with `SSH_ASKPASS_REQUIRE=force`
+  where no terminal is available (an agent). OpenSSH starts it with
+  `SSH_ASKPASS_PROMPT=none` before the key request and ends it with SIGTERM
+  once the key answered, whatever the answer (`readpass.c`, `notify_start`
+  and `notify_complete`). The subject is the destination of the parent
+  `ssh` (`kern.procargs2`, `/proc/<pid>/cmdline`), with `push` or `fetch`
+  for git. The result is read after the answer: `fido2-token -I` gives the
+  fingerprint attempts left (`uv retries`); a success restores the key
+  maximum, a miss lowers it. Fewer than the highest count seen
+  (`uv-retries.json` in the state directory) is a miss, 0 is `pin`, a wait
+  of 25 s or more is `timeout`, anything else is `ok`. The key is not read
+  before the answer: `ssh` starts its key request right after starting
+  askpass, and a second request at that moment can make the key answer
+  `ssh` with a busy error. Other questions (passphrase, host key, PIN) are
+  refused with exit code 1, so `ssh` fails as it does without a terminal;
+  a PIN question also goes to the panel as `pin`.
+- **Panel.** `keyer requests --json` prints the stream, a JSON object per
+  line; without `--json`, a text line per change. A panel is a separate
+  process reading that stream: the watcher holds secrets and stays free of
+  graphics libraries. macOS: `contrib/darwin/panel/KeyerPanel.swift`, a
+  card per request in the top right corner of the active screen
+  (non-activating `NSPanel`, all spaces, no focus taken): blue while
+  waiting, red on a miss or a failure, green for 2.5 s on success; a click
+  hides a card. It reconnects 2 s after the stream ends. Linux and Windows
+  have no panel yet: the notification fallback stays.
 
 ## 4. Vault key
 
@@ -634,7 +684,7 @@ the core interfaces and are selected by file name suffix.
 | Package | Core | Linux | macOS | Windows |
 |---|---|---|---|---|
 | `cmd/keyer` | `main.go` — command parsing | — | — | — |
-| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
+| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go`, `touch.go`, `askpass.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
 | `internal/platform` | `platform.go` — interface set, `Auditor` | `platform_linux.go`, `audit_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
 | `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
 | `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
@@ -644,9 +694,11 @@ the core interfaces and are selected by file name suffix.
 | `internal/journal` | `journal.go` | — | — | — |
 | `internal/openpgpkey` | `openpgpkey.go` (derivation, recipients file) | — | — | — |
 | `internal/config` | `settings.go`, `paths.go` (interface) | `paths_linux.go` | `paths_darwin.go` | `paths_windows.go` |
+| `internal/asks` | `asks.go` (touch requests of the panel) | — | — | — |
+| `internal/procargs` | `procargs.go` (parsers) | `procargs_linux.go` | `procargs_darwin.go` | `procargs_other.go` |
 | `internal/ipc` | `ipc.go` (protocol) | `peer_linux.go` | `peer_darwin.go` | `peer_windows.go` |
 | `internal/secret` | `secret.go` (`Buffer`, `Wipe`) | `mlock_linux.go`, `harden_linux.go` | `mlock_darwin.go`, `harden_darwin.go` | `mlock_windows.go`, `harden_windows.go` |
-| `contrib` | — | `keyer-watch.service`, `70-keyer.rules`, `keyer-telegram.desktop` | `keyer.watch.plist`, `keyer-run-telegram.sh` | `keyer-watch.xml` |
+| `contrib` | — | `keyer-watch.service`, `70-keyer.rules`, `keyer-telegram.desktop` | `keyer.watch.plist`, `keyer-run-telegram.sh`, `keyer.panel.plist`, `panel/KeyerPanel.swift` | `keyer-watch.xml` |
 
 ## 10. Tests
 

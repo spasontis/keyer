@@ -1,0 +1,114 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/spasontis/keyer/internal/fido"
+	"github.com/spasontis/keyer/internal/ipc"
+)
+
+// follow connects a panel and returns its stream of requests.
+func (e *env) follow() <-chan ipc.Ask {
+	e.t.Helper()
+	cl, err := e.a.watcher(e.p.layout)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ch := make(chan ipc.Ask, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	e.t.Cleanup(cancel)
+	go func() {
+		_ = cl.Follow(ctx, func(r ipc.Response) error {
+			ch <- *r.Ask
+			return nil
+		})
+	}()
+	// Follow is ready once the watcher counts the panel.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := cl.Call(context.Background(), ipc.Request{Op: ipc.OpAsk, Ask: &ipc.Ask{Subject: "probe"}})
+		if err == nil && r.Followers > 0 {
+			_, _ = cl.Call(context.Background(), ipc.Request{Op: ipc.OpAskState, Ask: &ipc.Ask{ID: r.Ask.ID, State: ipc.AskOK}})
+			for a := range ch {
+				if a.ID == r.Ask.ID && a.State == ipc.AskOK {
+					return ch
+				}
+			}
+		}
+		if err == nil {
+			_, _ = cl.Call(context.Background(), ipc.Request{Op: ipc.OpAskState, Ask: &ipc.Ask{ID: r.Ask.ID, State: ipc.AskOK}})
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.t.Fatal("panel not connected")
+	return nil
+}
+
+func next(t *testing.T, ch <-chan ipc.Ask) ipc.Ask {
+	t.Helper()
+	select {
+	case a := <-ch:
+		return a
+	case <-time.After(3 * time.Second):
+		t.Fatal("no request change")
+	}
+	return ipc.Ask{}
+}
+
+func TestPanelShowsOpenTouch(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	e.startWatcher()
+	pr := &fakePrompter{}
+	e.p.prompt = pr
+	e.a.Terminal = func(any) bool { return false }
+	e.a.Getenv = func(k string) string {
+		if k == "CLAUDECODE" {
+			return "1"
+		}
+		return ""
+	}
+	ch := e.follow()
+	ctx := ctxT(t)
+
+	e.must(e.a.Open(ctx, "sessions", OpenOptions{}))
+	a := next(t, ch)
+	if a.State != ipc.AskPending || a.Subject != "sessions" || len(a.Source) < 5 || a.Source[:5] != "agent" {
+		t.Fatalf("%+v", a)
+	}
+	if b := next(t, ch); b.ID != a.ID || b.State != ipc.AskOK {
+		t.Fatalf("%+v", b)
+	}
+	// The panel showed the request: no notification on top.
+	if pr.count() != 0 {
+		t.Fatalf("notification next to the panel: %v", pr.texts)
+	}
+
+	// A key without the credential: the panel gets the failure.
+	e.must(e.a.Close(ctx, "sessions"))
+	e.p.auth.insert("dev2")
+	if err := e.a.Open(ctx, "sessions", OpenOptions{}); err == nil {
+		t.Fatal("foreign key opened")
+	}
+	a = next(t, ch)
+	if b := next(t, ch); b.ID != a.ID || b.State != ipc.AskFailed {
+		t.Fatalf("%+v", b)
+	}
+}
+
+func TestAskState(t *testing.T) {
+	cases := map[string]error{
+		ipc.AskOK:      nil,
+		ipc.AskTimeout: &fido.Error{Code: "FIDO_ERR_USER_ACTION_TIMEOUT", Err: fido.ErrTimeout},
+		ipc.AskPIN:     &fido.Error{Code: "FIDO_ERR_UV_BLOCKED", Err: fido.ErrUVBlocked},
+		ipc.AskFailed:  errors.New("mount failed"),
+	}
+	for want, err := range cases {
+		if got := askState(err); got != want {
+			t.Errorf("%v: %s, want %s", err, got, want)
+		}
+	}
+}

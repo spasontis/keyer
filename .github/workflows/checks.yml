@@ -30,3 +30,6 @@ jobs:
         shell: bash
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Request panel compiles
+        if: runner.os == 'macOS'
+        run: swiftc -typecheck contrib/darwin/panel/KeyerPanel.swift

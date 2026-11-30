@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/spasontis/keyer/internal/fido"
+	"github.com/spasontis/keyer/internal/ipc"
 )
 
 // pinHint adds the retry line with --pin to a failed fingerprint check. The
@@ -40,6 +41,7 @@ func (a *App) retryFingerprint(ctx context.Context, pin bool, f func(context.Con
 		if pin || i == uvRetries || !fido.FingerprintMiss(err) {
 			return err
 		}
+		a.asking.update(ipc.AskMiss, 0)
 		a.say("Fingerprint not recognized: touch the key again")
 	}
 }

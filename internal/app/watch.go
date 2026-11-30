@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/spasontis/keyer/internal/asks"
 	"github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/ipc"
 	"github.com/spasontis/keyer/internal/journal"
@@ -85,7 +86,16 @@ func (a *App) watch(ctx context.Context, ready func(*watch.Watcher)) error {
 	} else {
 		w.Idle = unavailableIdle{err}
 	}
-	srv := &ipc.Server{Path: l.Socket(), Guard: guard, Handler: ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ipc.Response {
+	// Touch requests for the request panel: names only, kept apart from the
+	// place state, so a failure here leaves opening and closing as they are.
+	var broker asks.Broker
+	srv := &ipc.Server{Path: l.Socket(), Guard: guard, Follow: func(ctx context.Context, send func(ipc.Response) error) {
+		followAsks(ctx, &broker, send)
+	}, Handler: ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ipc.Response {
+		switch req.Op {
+		case ipc.OpAsk, ipc.OpAskState:
+			return handleAsk(&broker, req)
+		}
 		st := w.Status()
 		resp := ipc.Response{OK: true, Healthy: st.Healthy, KeyPresent: st.KeyPresent, Registered: st.Registered, CloseFailed: st.CloseFailed}
 		switch req.Op {
@@ -134,6 +144,48 @@ func (a *App) watch(ctx context.Context, ready func(*watch.Watcher)) error {
 			err = errors.New("watcher socket closed")
 		}
 		return errors.Join(fmt.Errorf("watcher socket: %w", err), rerr)
+	}
+}
+
+// handleAsk serves OpAsk and OpAskState.
+func handleAsk(b *asks.Broker, req ipc.Request) ipc.Response {
+	if req.Ask == nil {
+		return ipc.Response{Error: "no request"}
+	}
+	if req.Op == ipc.OpAsk {
+		a, n, err := b.Begin(*req.Ask)
+		if err != nil {
+			return ipc.Response{Error: err.Error()}
+		}
+		return ipc.Response{OK: true, Ask: &a, Followers: n}
+	}
+	if err := b.Update(*req.Ask); err != nil {
+		return ipc.Response{Error: err.Error()}
+	}
+	return ipc.Response{OK: true, Followers: b.Followers()}
+}
+
+// followAsks streams the pending requests, then every change.
+func followAsks(ctx context.Context, b *asks.Broker, send func(ipc.Response) error) {
+	snap, ch, cancel := b.Subscribe()
+	defer cancel()
+	for i := range snap {
+		if send(ipc.Response{OK: true, Ask: &snap[i]}) != nil {
+			return
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case a, ok := <-ch:
+			if !ok {
+				return
+			}
+			if send(ipc.Response{OK: true, Ask: &a}) != nil {
+				return
+			}
+		}
 	}
 }
 

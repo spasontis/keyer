@@ -40,6 +40,11 @@ type App struct {
 	Start func(argv []string) error
 	// RunGPG runs gpg with stdin and returns its stdout; nil means os/exec.
 	RunGPG func(ctx context.Context, argv []string, stdin []byte) ([]byte, error)
+	// Getenv reads the environment; nil means os.Getenv.
+	Getenv func(string) string
+
+	// asking is the touch request shown by the panel while the key waits.
+	asking *touchAsk
 }
 
 // New returns the commands on this OS platform with the process I/O.

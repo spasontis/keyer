@@ -185,15 +185,29 @@ func TouchText(place string) string { return place + ": touch the key" }
 // promptNotifyTimeout bounds the notification program.
 const promptNotifyTimeout = 3 * time.Second
 
-// promptTouch prints the touch prompt. Without a terminal on stdin, stdout
-// or stderr (a desktop launcher, a script) the prompt also goes to the
-// platform notification. A failed notification is a WARNING: the open
-// continues, the key LED blinks anyway.
-func (a *App) promptTouch(ctx context.Context, name string) {
+// promptTouch prints the touch prompt and registers the request with the
+// request panel. Without a terminal on stdin, stdout or stderr (an agent, a
+// desktop launcher, a script) and without a panel that shows the request,
+// the prompt also goes to the platform notification. A failed notification
+// is a WARNING: the open continues, the key LED blinks anyway. The returned
+// function reports the touch result to the panel.
+func (a *App) promptTouch(ctx context.Context, name string) func(error) {
 	a.say("Touch key (%s)", name)
-	if a.isTerminal(a.In) && a.isTerminal(a.Out) && a.isTerminal(a.Err) {
-		return
+	t, shown := a.beginAsk(ctx, name, a.source())
+	a.asking = t
+	done := func(err error) {
+		a.asking = nil
+		t.finish(err)
 	}
+	if shown || (a.isTerminal(a.In) && a.isTerminal(a.Out) && a.isTerminal(a.Err)) {
+		return done
+	}
+	a.notify(ctx, TouchText(name))
+	return done
+}
+
+// notify shows the platform notification.
+func (a *App) notify(ctx context.Context, text string) {
 	pr, err := a.P.Prompter()
 	if err != nil {
 		a.say("WARNING: touch notification: %v", err)
@@ -204,7 +218,7 @@ func (a *App) promptTouch(ctx context.Context, name string) {
 	}
 	pctx, cancel := context.WithTimeout(ctx, promptNotifyTimeout)
 	defer cancel()
-	if err := pr.Prompt(pctx, TouchText(name)); err != nil {
+	if err := pr.Prompt(pctx, text); err != nil {
 		a.say("WARNING: touch notification: %v", err)
 	}
 }
@@ -227,7 +241,14 @@ func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name str
 // unwrapFIDO opens M with a key touch. Resident slots go first: one touch
 // covers all of them. Then the credential ID slots, one request each, as
 // before resident slots existed.
-func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool) (*secret.Buffer, *keyslot.Slot, error) {
+func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool) (m *secret.Buffer, s *keyslot.Slot, err error) {
+	done := func(error) {}
+	defer func() { done(err) }()
+	return a.unwrapFIDOKey(ctx, j, name, h, pin, &done)
+}
+
+// unwrapFIDOKey is unwrapFIDO; done is set once the touch is requested.
+func (a *App) unwrapFIDOKey(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool, done *func(error)) (*secret.Buffer, *keyslot.Slot, error) {
 	slots := h.SlotsOf(keyslot.KindFIDO2)
 	resident := len(h.SlotsOf(keyslot.KindFIDO2RK)) > 0
 	if len(slots) == 0 && !resident {
@@ -242,7 +263,7 @@ func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *
 	if err != nil {
 		return nil, nil, err
 	}
-	a.promptTouch(ctx, name)
+	*done = a.promptTouch(ctx, name)
 	var last error = fido.ErrNoCredentials
 	if resident {
 		m, s, err := a.unwrapResident(ctx, j, name, h, auth, pin)

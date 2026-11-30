@@ -98,3 +98,56 @@ func TestMissingDirNoWatcher(t *testing.T) {
 		t.Fatalf("no directory: %v", err)
 	}
 }
+
+func TestFollowStream(t *testing.T) {
+	p := sockPath(t)
+	got := make(chan struct{})
+	s := &Server{Path: p, Guard: guard{}, Handler: HandlerFunc(func(context.Context, Request) Response { return Response{OK: true} }),
+		Follow: func(ctx context.Context, send func(Response) error) {
+			for i := uint64(1); i <= 3; i++ {
+				if err := send(Response{OK: true, Ask: &Ask{ID: i, State: AskPending}}); err != nil {
+					return
+				}
+			}
+			<-ctx.Done()
+			close(got)
+		}}
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	sctx, scancel := context.WithCancel(context.Background())
+	go s.Serve(sctx)
+	t.Cleanup(func() { scancel(); s.Close() })
+
+	c := &Client{Path: p, Guard: guard{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var ids []uint64
+	stop := errors.New("stop")
+	err := c.Follow(ctx, func(r Response) error {
+		ids = append(ids, r.Ask.ID)
+		if len(ids) == 3 {
+			return stop
+		}
+		return nil
+	})
+	if err != stop || len(ids) != 3 || ids[2] != 3 {
+		t.Fatalf("%v %v", ids, err)
+	}
+	select {
+	case <-got:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not see the disconnect")
+	}
+}
+
+func TestFollowRefusedWithoutHandler(t *testing.T) {
+	p := sockPath(t)
+	serve(t, p, guard{})
+	c := &Client{Path: p, Guard: guard{}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Follow(ctx, func(Response) error { return nil }); err == nil {
+		t.Fatal("follow without a handler was not refused")
+	}
+}

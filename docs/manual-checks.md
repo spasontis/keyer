@@ -340,6 +340,26 @@ the SSH agent is not cleared.
 3. Steps 3 and 4 of §1.8.
    Expected: as in §1.8.
 
+### 2.7. Request panel and SSH touch
+
+1. Build and load the panel: `contrib/darwin/keyer.panel.plist` with real
+   paths; `ln -s keyer <dir>/keyer-askpass` next to `keyer`.
+   Expected: `keyer requests` in a terminal prints nothing and waits.
+2. Without a terminal: `SSH_ASKPASS=<dir>/keyer-askpass
+   SSH_ASKPASS_REQUIRE=force ssh -o ControlPath=none -T git@<host> </dev/null`
+   with a key of `~/.ssh/config`; touch with the enrolled finger.
+   Expected: a blue card `Touch the key`, `<host>` and the source while the
+   LED blinks; green `Accepted` after the touch; `keyer requests` prints
+   `pending` and `ok`.
+3. Step 2, touch with another finger.
+   Expected: red `Fingerprint not recognized (N left)`; `ssh` fails.
+   Then step 2 with the enrolled finger restores the count.
+4. Step 2, no touch.
+   Expected: grey `No touch in time` after the key timeout (about 30 s).
+5. `keyer open test` from a script (stdin from `/dev/null`).
+   Expected: a card `test`, no notification on top of it; green after the
+   touch. With the panel stopped: the notification, as in §2.5.
+
 ### 2.6. OpenPGP key
 
 1. `brew install gnupg`; steps 2–6 of §1.9 with

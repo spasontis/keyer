@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for the Keyer request panel (contrib/darwin/panel). The
+  paths are fictitious: replace /opt/keyer/bin with the real directory.
+  launchd does not expand ~ or variables.
+
+  Build and install without administrator rights:
+    swiftc -O -o /opt/keyer/bin/keyer-panel contrib/darwin/panel/KeyerPanel.swift
+    cp keyer.panel.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keyer.panel.plist
+  Stop (nothing closes, the panel holds no state):
+    launchctl bootout gui/$(id -u)/keyer.panel
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>keyer.panel</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/keyer/bin/keyer-panel</string>
+		<string>/opt/keyer/bin/keyer</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>

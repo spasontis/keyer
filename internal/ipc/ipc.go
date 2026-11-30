@@ -35,7 +35,41 @@ const (
 	OpPing     = "ping"
 	OpStatus   = "status"
 	OpRegister = "register"
+	// OpAsk registers a touch request for the request panel; the response
+	// carries its ID and the number of panels that show it.
+	OpAsk = "ask"
+	// OpAskState updates a registered request (Ask.ID, Ask.State).
+	OpAskState = "ask-state"
+	// OpFollow streams requests: the pending ones first, then every change,
+	// one Response with Ask per line, until the client disconnects.
+	OpFollow = "follow"
 )
+
+// Ask states.
+const (
+	AskPending = "pending" // waiting for a touch
+	AskMiss    = "miss"    // fingerprint not recognized, the key waits again
+	AskOK      = "ok"      // touch accepted
+	AskFailed  = "failed"  // the key refused or the command failed
+	AskTimeout = "timeout" // no touch in time
+	AskPIN     = "pin"     // the fingerprint is blocked or a PIN is asked: terminal only
+	AskExpired = "expired" // the requester went away without a result
+)
+
+// Ask is a touch request shown by the request panel. It carries names only:
+// a place, an SSH host, a directory; no secrets.
+type Ask struct {
+	ID uint64 `json:"id,omitempty"`
+	// Subject is what the touch opens: a place, an SSH host.
+	Subject string `json:"subject,omitempty"`
+	// Source is who asks: "agent", "terminal" or "process", with the
+	// directory name.
+	Source string `json:"source,omitempty"`
+	State  string `json:"state,omitempty"`
+	// Left is the fingerprint attempts left on the key after a miss; 0 is
+	// unknown.
+	Left int `json:"left,omitempty"`
+}
 
 // Request — a request to the watcher.
 type Request struct {
@@ -54,6 +88,8 @@ type Request struct {
 	// Fresh — the vault was mounted by this open, the open time restarts
 	// (OpRegister).
 	Fresh bool `json:"fresh,omitempty"`
+	// Ask is the request of OpAsk and OpAskState.
+	Ask *Ask `json:"ask,omitempty"`
 }
 
 // Response — a watcher response.
@@ -65,6 +101,11 @@ type Response struct {
 	Registered []string `json:"registered,omitempty"`
 	// CloseFailed — the last close was not confirmed, retrying.
 	CloseFailed bool `json:"close_failed,omitempty"`
+	// Ask is the registered request (OpAsk) or a streamed change (OpFollow).
+	Ask *Ask `json:"ask,omitempty"`
+	// Followers is the number of connected panels (OpAsk): 0 means nobody
+	// shows the request and the caller falls back to a notification.
+	Followers int `json:"followers,omitempty"`
 }
 
 // Handler handles a request.
@@ -87,6 +128,9 @@ type Server struct {
 	Path    string
 	Guard   Guard
 	Handler Handler
+	// Follow serves OpFollow: it sends changes until ctx ends (the client
+	// disconnected or the server stops) or send fails. nil refuses OpFollow.
+	Follow func(ctx context.Context, send func(Response) error)
 
 	mu sync.Mutex
 	ln net.Listener
@@ -180,7 +224,32 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		_ = writeMsg(c, Response{Error: "request not parsed"})
 		return
 	}
+	if req.Op == OpFollow {
+		s.follow(ctx, c)
+		return
+	}
 	_ = writeMsg(c, s.Handler.Handle(ctx, req))
+}
+
+// follow streams changes without a deadline. The client sends nothing
+// after the request: a read that returns means it disconnected.
+func (s *Server) follow(ctx context.Context, c net.Conn) {
+	if s.Follow == nil {
+		_ = writeMsg(c, Response{Error: "follow not supported"})
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		var b [1]byte
+		_, _ = c.Read(b[:])
+		cancel()
+	}()
+	s.Follow(ctx, func(r Response) error {
+		_ = c.SetWriteDeadline(time.Now().Add(timeout))
+		return writeMsg(c, r)
+	})
 }
 
 func writeMsg(c net.Conn, v any) error {
@@ -231,6 +300,76 @@ type Client struct {
 
 // ErrNoWatcher — the watcher does not respond.
 var ErrNoWatcher = errors.New("watcher not responding: keyer watch is not running")
+
+// dial checks the socket directory, connects and checks the peer.
+func (cl *Client) dial(ctx context.Context) (net.Conn, error) {
+	if cl.Guard == nil {
+		return nil, fmt.Errorf("socket check: %w", ErrNotImplemented)
+	}
+	dir := filepath.Dir(cl.Path)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		// keyer watch creates the directory: if it is missing, the watcher never ran.
+		return nil, fmt.Errorf("%w (no directory %s)", ErrNoWatcher, dir)
+	}
+	if err := cl.Guard.CheckDir(dir); err != nil {
+		return nil, fmt.Errorf("socket directory: %w", err)
+	}
+	d := net.Dialer{Timeout: timeout}
+	c, err := d.DialContext(ctx, "unix", cl.Path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNoWatcher, err)
+	}
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	if err := cl.Guard.CheckPeer(c); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("peer: %w", err)
+	}
+	return c, nil
+}
+
+// Follow sends OpFollow and calls f for every streamed response until ctx
+// ends, the watcher closes the stream or f returns an error.
+func (cl *Client) Follow(ctx context.Context, f func(Response) error) error {
+	c, err := cl.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	if err := writeMsg(c, Request{Op: OpFollow}); err != nil {
+		return err
+	}
+	_ = c.SetDeadline(time.Time{})
+	r := bufio.NewReaderSize(c, maxMsg)
+	for {
+		line, err := r.ReadSlice('\n')
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				return errors.New("message too long")
+			}
+			return fmt.Errorf("%w: %v", ErrNoWatcher, err)
+		}
+		var resp Response
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&resp); err != nil {
+			return err
+		}
+		if !resp.OK {
+			if resp.Error == "" {
+				resp.Error = "refused"
+			}
+			return errors.New(resp.Error)
+		}
+		if err := f(resp); err != nil {
+			return err
+		}
+	}
+}
 
 // Call sends a request. A response with an error is returned as an error.
 func (cl *Client) Call(ctx context.Context, req Request) (Response, error) {
