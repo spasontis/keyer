@@ -23,6 +23,12 @@ func TestDarwinProcs(t *testing.T) {
 	if err := os.WriteFile(exe, src, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// macOS 26 kills a copied platform binary on exec (SIGKILL, exit 137): the
+	// Apple signature is bound to the system path. An ad-hoc signature lets the
+	// copy run; without it Find saw only a zombie and the test failed.
+	if out, err := exec.Command("/usr/bin/codesign", "-f", "-s", "-", exe).CombinedOutput(); err != nil {
+		t.Skipf("codesign: %v: %s", err, out)
+	}
 	cmd := exec.Command(exe, "30")
 	if err := cmd.Start(); err != nil {
 		t.Skip(err)
