@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spasontis/keyer/internal/closer"
@@ -56,7 +58,7 @@ type Platform interface {
 	Locker() (closer.Locker, error)
 	// Runner starts programs without a shell.
 	Runner() closer.Runner
-	// Tools returns the absolute paths of ssh and ssh-add.
+	// Tools returns the absolute paths of ssh, ssh-add, gpg and gpgconf.
 	Tools() closer.Tools
 	// IPC returns the watcher socket checks.
 	IPC() (ipc.Guard, error)
@@ -193,4 +195,48 @@ type Finding struct {
 // Optional platform part.
 type Auditor interface {
 	Audit(ctx context.Context) []Finding
+}
+
+// ToolDir returns the first of dirs that holds all the named programs as
+// regular executables not writable by group or others, in a directory not
+// writable by others. Used where the programs come from a package manager
+// in a user-owned prefix, so the root-owned check of system tools does not
+// apply.
+func ToolDir(dirs []string, names ...string) (string, error) {
+	var errs []error
+	for _, dir := range dirs {
+		if err := checkToolDir(dir, names); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return dir, nil
+	}
+	return "", fmt.Errorf("%s not found: %w", strings.Join(names, ", "), errors.Join(errs...))
+}
+
+func checkToolDir(dir string, names []string) error {
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("%s: path is not absolute", dir)
+	}
+	di, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !di.IsDir() || di.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("%s: not a directory or writable by others", dir)
+	}
+	for _, n := range names {
+		p := filepath.Join(dir, n)
+		fi, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+			return fmt.Errorf("%s is not an executable file", p)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("%s: writable by group or others", p)
+		}
+	}
+	return nil
 }

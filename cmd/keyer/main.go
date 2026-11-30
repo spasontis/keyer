@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/spasontis/keyer/internal/app"
@@ -18,7 +19,8 @@ import (
 const usage = `keyer — key-bound session vaults
 
   keyer check [--no-touch] [--key <label>]   read-only checks, nothing written to the key
-  keyer key add <label>                      FIDO2 credential on the inserted key
+  keyer key add <label>                      resident FIDO2 credential on the inserted key;
+                                             refused if the key already holds one
   keyer init <place> [<key label>]           create a vault: key slot and recovery phrase
   keyer enroll <place> <key label> [--phrase]
                                              create a vault or add a slot for a second key
@@ -32,6 +34,12 @@ const usage = `keyer — key-bound session vaults
                                              a place also closes open places of a higher level
   keyer run <client> [args]                  start a client from an open vault
   keyer run <place>/<client> [args]          open the place if closed, then start the client
+  keyer gpg public [--pin|--phrase] [--generation <n>]
+                                             derived OpenPGP public key to stdout
+  keyer gpg open <place> [--pin|--phrase] [--generation <n>]
+                                             derived secret key to a gpg-agent inside the open
+                                             place; prints its GNUPGHOME
+  keyer gpg close <place>                    stop that gpg-agent and remove its GnuPG home
   keyer watch                                key removal watcher, max_open and idle_close timers
   keyer status                               vault and watcher state
 
@@ -114,6 +122,8 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 			return errUsage
 		}
 		return a.KeyAdd(ctx, rest[1])
+	case "gpg":
+		return dispatchGPG(ctx, a, rest)
 	case "init":
 		pos, _, _, err := flags(rest, nil, nil)
 		if err != nil || len(pos) < 1 || len(pos) > 2 {
@@ -183,6 +193,44 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 	case "help", "-h", "--help":
 		fmt.Fprint(stderr, usage)
 		return nil
+	}
+	return errUsage
+}
+
+// dispatchGPG parses keyer gpg public|open|close.
+func dispatchGPG(ctx context.Context, a *app.App, rest []string) error {
+	if len(rest) < 1 {
+		return errUsage
+	}
+	pos, b, v, err := flags(rest[1:], []string{"--pin", "--phrase"}, []string{"--generation"})
+	if err != nil {
+		return errUsage
+	}
+	o := app.GPGOptions{PIN: b["--pin"], Phrase: b["--phrase"]}
+	if g, ok := v["--generation"]; ok {
+		n, err := strconv.Atoi(g)
+		if err != nil || n < 1 {
+			return errUsage
+		}
+		o.Generation = n
+	}
+	switch rest[0] {
+	case "public":
+		if len(pos) != 0 {
+			return errUsage
+		}
+		return a.GPGPublic(ctx, o)
+	case "open":
+		if len(pos) != 1 {
+			return errUsage
+		}
+		return a.GPGOpen(ctx, pos[0], o)
+	case "close":
+		if len(pos) != 1 || o != (app.GPGOptions{}) {
+			return errUsage
+		}
+		// Like close: not interrupted by a signal.
+		return a.GPGClose(context.WithoutCancel(ctx), pos[0])
 	}
 	return errUsage
 }

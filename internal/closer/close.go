@@ -52,10 +52,15 @@ type Runner interface {
 	Run(ctx context.Context, argv []string) error
 }
 
-// Tools — absolute program paths for the SSH step. Empty means the step is skipped.
+// Tools — absolute program paths for the SSH and GnuPG steps. Empty means
+// the step is skipped (SSH) or fails (GnuPG, when a vault holds a GnuPG home).
 type Tools struct {
 	SSH    string
 	SSHAdd string
+	// GPG is used by keyer gpg open to import the derived key.
+	GPG string
+	// GPGConf stops the gpg-agent of a GnuPG home inside a vault.
+	GPGConf string
 }
 
 // Service — a service for step 2.
@@ -106,6 +111,7 @@ const (
 	StepHolders  = "holders"
 	StepVault    = "vault"
 	StepSSH      = "ssh"
+	StepGPG      = "gpg"
 )
 
 // StepResult — step result.
@@ -206,7 +212,8 @@ func (c *Closer) record(rep *Report, step, name string, err error) {
 
 // MaxDuration — upper bound of Close for a plan with the given number of
 // groups and vaults: Total per group for clients and services, VaultTotal
-// and two StepTimeout per vault, SSH, screen.
+// and two StepTimeout per vault, SSH, screen. The GnuPG step runs inside
+// VaultTotal.
 func (c *Closer) MaxDuration(groups, vaults int) time.Duration {
 	c.defaults()
 	return time.Duration(groups)*c.Total + time.Duration(vaults)*(c.VaultTotal+2*c.StepTimeout) + 2*c.StepTimeout
@@ -437,6 +444,7 @@ func (c *Closer) closeVault(ctx, base context.Context, rep *Report, v vault.Vaul
 		c.record(rep, StepVault, name, c.vaultClose(ctx, v, false))
 		return
 	}
+	c.closeGPG(ctx, rep, v)
 	var errs []error
 	if err := c.vaultClose(ctx, v, false); err == nil && c.closed(ctx, v) {
 		c.record(rep, StepVault, name, nil)

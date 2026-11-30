@@ -1,0 +1,392 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spasontis/keyer/internal/closer"
+	"github.com/spasontis/keyer/internal/fido"
+	"github.com/spasontis/keyer/internal/ipc"
+	"github.com/spasontis/keyer/internal/journal"
+	"github.com/spasontis/keyer/internal/keyslot"
+	"github.com/spasontis/keyer/internal/openpgpkey"
+	"github.com/spasontis/keyer/internal/secret"
+	"github.com/spasontis/keyer/internal/vault"
+)
+
+// GPGOptions holds the keyer gpg parameters.
+type GPGOptions struct {
+	// PIN makes the libfido2 tool ask for the PIN, as in OpenOptions.
+	PIN bool
+	// Phrase derives the key from a recovery phrase instead of the key.
+	Phrase bool
+	// Generation selects the derived key; 0 means 1.
+	Generation int
+}
+
+func (o GPGOptions) generation() int {
+	if o.Generation == 0 {
+		return 1
+	}
+	return o.Generation
+}
+
+// gpgSocketMax bounds the GnuPG home path plus the longest agent socket
+// name: gpg-agent does not start when the socket path exceeds sun_path (104
+// bytes on macOS, 108 on Linux; the smaller one is used everywhere). Tests
+// with long temp paths raise it: their gpg is fake.
+var gpgSocketMax = 104
+
+const (
+	gpgLongSocket = "/S.gpg-agent.browser"
+	// gpgSecretMax is the locked buffer for the binary secret key; the
+	// derived key is under 1 KiB.
+	gpgSecretMax = 8 << 10
+	// gpgRecipientsMax bounds the recipients file.
+	gpgRecipientsMax = 1 << 20
+	gpgTimeout       = 30 * time.Second
+)
+
+// deriveGPG derives the OpenPGP key from a touch of a resident credential
+// or from a recovery phrase. Returns the journal tag of the source.
+func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GPGOptions) (*openpgpkey.Key, string, error) {
+	gen := o.generation()
+	if o.PIN && o.Phrase {
+		return nil, "", errors.New("--pin and --phrase are mutually exclusive")
+	}
+	if o.Phrase {
+		if err := j.Write(journal.Entry{Event: journal.GPGRequest, Place: name, Slot: PhraseLabel}); err != nil {
+			return nil, "", fmt.Errorf("journal: %w", err)
+		}
+		in, err := a.readSecret("Phrase: ", 128)
+		if err != nil {
+			return nil, "", err
+		}
+		e, err := keyslot.ParsePhrase(in.Bytes())
+		in.Destroy()
+		if err != nil {
+			return nil, "", err
+		}
+		defer e.Destroy()
+		k, err := openpgpkey.Derive(openpgpkey.FromPhrase, e, gen)
+		return k, PhraseLabel, err
+	}
+	if o.PIN {
+		if f, ok := a.In.(*os.File); !ok || !a.isTerminal(f) {
+			return nil, "", errors.New("--pin requires a terminal: the PIN is entered into the libfido2 tool")
+		}
+	}
+	input, err := openpgpkey.PRFInput(gen)
+	if err != nil {
+		return nil, "", err
+	}
+	auth, err := a.listedAuthenticator()
+	if err != nil {
+		return nil, "", err
+	}
+	prompt := name
+	if prompt == "" {
+		prompt = "OpenPGP key"
+	}
+	a.promptTouch(ctx, prompt)
+	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), o.PIN)
+	if errors.Is(err, fido.ErrUVBlocked) {
+		err = fmt.Errorf("%w: keyer gpg ... --pin", err)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	defer d.HMAC.Destroy()
+	k, err := openpgpkey.Derive(openpgpkey.FromKey, d.HMAC, gen)
+	return k, userTag(d.UserID), err
+}
+
+// GPGPublic implements keyer gpg public: the armored public key to stdout,
+// for the recipients of an encrypted repository; the fingerprints to
+// stderr.
+func (a *App) GPGPublic(ctx context.Context, o GPGOptions) error {
+	if err := a.P.Harden(); err != nil {
+		return fmt.Errorf("process hardening: %w", err)
+	}
+	l, err := a.layout()
+	if err != nil {
+		return err
+	}
+	j, closeJ, err := a.journal(l)
+	if err != nil {
+		return err
+	}
+	defer closeJ()
+	k, tag, err := a.deriveGPG(ctx, j, "", o)
+	if err != nil {
+		_ = j.Write(journal.Entry{Event: journal.GPGRequest, Result: journal.ResultError, Detail: err.Error()})
+		return err
+	}
+	defer k.Destroy()
+	if err := k.WritePublic(a.Out, true); err != nil {
+		return err
+	}
+	_ = j.Write(journal.Entry{Event: journal.GPGRequest, Cred: tag, Result: journal.ResultOK, Detail: "public"})
+	a.say("ok: OpenPGP key %s, encryption subkey %s, generation %d", k.Fingerprint(), k.SubkeyFingerprint(), o.generation())
+	return nil
+}
+
+// GPGOpen implements keyer gpg open <place>: the derived secret key goes to
+// a gpg-agent whose GnuPG home is inside the open vault of the place, so the
+// key file gpg-agent writes is encrypted at rest with the vault and goes
+// away with it. The close sequence stops that agent and removes the home
+// before the unmount, on keyer close and on key removal alike. The GnuPG
+// home path is printed to stdout for GNUPGHOME.
+func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error) {
+	if err := a.P.Harden(); err != nil {
+		return fmt.Errorf("process hardening: %w", err)
+	}
+	l, err := a.layout()
+	if err != nil {
+		return err
+	}
+	j, closeJ, err := a.journal(l)
+	if err != nil {
+		return err
+	}
+	defer closeJ()
+	fail := func(e error) error {
+		_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Result: journal.ResultError, Detail: e.Error()})
+		return e
+	}
+	tools := a.P.Tools()
+	if !filepath.IsAbs(tools.GPG) || !filepath.IsAbs(tools.GPGConf) {
+		return fail(errors.New("gpg and gpgconf not found"))
+	}
+	// The same gate as open: without an armed watcher nothing would stop the
+	// agent when the key is removed.
+	wc, err := a.watcher(l)
+	if err != nil {
+		return fail(err)
+	}
+	st, err := wc.Call(ctx, ipc.Request{Op: ipc.OpPing})
+	if err != nil {
+		return fail(err)
+	}
+	if !st.Healthy || !st.KeyPresent {
+		return fail(ErrNotArmed)
+	}
+	p, h, err := a.placeWithHeader(l, name)
+	if err != nil {
+		return fail(err)
+	}
+	if cur, err := p.v.State(ctx); err != nil || cur != vault.StateOpen {
+		return fail(fmt.Errorf("place %q is not open: keyer open %s first", name, name))
+	}
+	mnt := p.v.MountPoint()
+	if err := vault.CheckID(mnt, h.VaultID); err != nil {
+		return fail(err)
+	}
+	home := vault.GPGHome(mnt)
+	if n := len(home) + len(gpgLongSocket); n >= gpgSocketMax {
+		return fail(fmt.Errorf("GnuPG home %s: agent socket path %d bytes, limit %d", home, n, gpgSocketMax-1))
+	}
+	// A home left by an earlier gpg open, or by a process killed before its
+	// close, is replaced: its agent may hold another generation.
+	if err := closer.StopGPG(ctx, a.P.Runner(), tools.GPGConf, home); err != nil {
+		return fail(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(home), 0o700); err != nil {
+		return fail(err)
+	}
+	if err := os.Mkdir(home, 0o700); err != nil {
+		return fail(err)
+	}
+	defer func() {
+		if err != nil {
+			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gpgTimeout)
+			if serr := closer.StopGPG(sctx, a.P.Runner(), tools.GPGConf, home); serr != nil {
+				a.say("error: GnuPG home of %s not removed: %v", name, serr)
+			}
+			cancel()
+		}
+	}()
+
+	k, tag, err := a.deriveGPG(ctx, j, name, o)
+	if err != nil {
+		return fail(err)
+	}
+	defer k.Destroy()
+	fpr := k.Fingerprint()
+
+	gpg := func(stdin []byte, args ...string) ([]byte, error) {
+		argv := append([]string{tools.GPG, "--homedir", home, "--batch", "--no-tty", "--pinentry-mode", "error"}, args...)
+		gctx, cancel := context.WithTimeout(ctx, gpgTimeout)
+		defer cancel()
+		return a.runGPG(gctx, argv, stdin)
+	}
+	rpath := vault.GPGRecipientsPath(mnt)
+	rdata, rerr := readLimited(rpath, gpgRecipientsMax)
+	switch {
+	case errors.Is(rerr, os.ErrNotExist):
+		a.say("WARNING: %s: no recipients file %s; only the derived key is imported", name, rpath)
+	case rerr != nil:
+		return fail(fmt.Errorf("recipients file: %w", rerr))
+	default:
+		fprs, err := openpgpkey.Fingerprints(bytes.NewReader(rdata))
+		if err != nil {
+			return fail(fmt.Errorf("recipients file: %w", err))
+		}
+		found := false
+		for _, f := range fprs {
+			found = found || f == fpr
+		}
+		// A key that is not among the recipients would encrypt pushes to a
+		// set that excludes this key, or come from the wrong generation or
+		// phrase: refused before gpg sees it.
+		if !found {
+			return fail(fmt.Errorf("the derived key %s is not in %s: another key, generation or phrase", fpr, rpath))
+		}
+		if _, err := gpg(rdata, "--import"); err != nil {
+			return fail(fmt.Errorf("recipients import: %w", err))
+		}
+	}
+
+	buf, err := secret.NewLocked(gpgSecretMax)
+	if err != nil {
+		return fail(err)
+	}
+	w := &lockedWriter{b: buf.Bytes()}
+	werr := k.WriteSecret(w)
+	if werr == nil {
+		_, werr = gpg(w.b[:w.n], "--import")
+	}
+	buf.Destroy()
+	if werr != nil {
+		return fail(fmt.Errorf("secret key import: %w", werr))
+	}
+	out, err := gpg(nil, "--with-colons", "--fingerprint", "--list-secret-keys", fpr)
+	if err != nil || !bytes.Contains(out, []byte("fpr:::::::::"+fpr+":")) {
+		return fail(fmt.Errorf("gpg does not list secret key %s: %v", fpr, err))
+	}
+	if err := j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Cred: tag, Result: journal.ResultOK}); err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	fmt.Fprintln(a.Out, home)
+	a.say("ok: OpenPGP key %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, name)
+	return nil
+}
+
+// GPGClose implements keyer gpg close <place>: stops the agent of the GnuPG
+// home in the place and removes the home, without closing the place.
+func (a *App) GPGClose(ctx context.Context, name string) error {
+	l, err := a.layout()
+	if err != nil {
+		return err
+	}
+	j, closeJ, err := a.journal(l)
+	if err != nil {
+		return err
+	}
+	defer closeJ()
+	p, _, err := a.placeWithHeader(l, name)
+	if err != nil {
+		return err
+	}
+	if cur, err := p.v.State(ctx); err != nil || cur != vault.StateOpen {
+		a.say("ok: %s is not open; its GnuPG home is removed at the next gpg open or close", name)
+		return nil
+	}
+	tools := a.P.Tools()
+	err = closer.StopGPG(ctx, a.P.Runner(), tools.GPGConf, vault.GPGHome(p.v.MountPoint()))
+	e := journal.Entry{Event: journal.GPGClose, Place: name, Result: journal.ResultOK}
+	if err != nil {
+		e.Result, e.Detail = journal.ResultError, err.Error()
+	}
+	_ = j.Write(e)
+	if err != nil {
+		return err
+	}
+	a.say("ok: gpg-agent of %s stopped, GnuPG home removed", name)
+	return nil
+}
+
+// runGPG runs gpg. stdin goes through bytes.Reader, whose WriteTo writes
+// to the pipe without an intermediate copy. The environment is inherited
+// without GNUPGHOME: --homedir names the home.
+func (a *App) runGPG(ctx context.Context, argv []string, stdin []byte) ([]byte, error) {
+	if a.RunGPG != nil {
+		return a.RunGPG(ctx, argv, stdin)
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GNUPGHOME=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Stdin = bytes.NewReader(stdin)
+	var out bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &out, n: 1 << 20}
+	var errb bytes.Buffer
+	cmd.Stderr = &limitedWriter{w: &errb, n: 4096}
+	// gpg starts gpg-agent as a daemon; should it keep a pipe open, Wait
+	// returns after this delay instead of hanging.
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(argv[0]), err, strings.TrimSpace(errb.String()))
+	}
+	return out.Bytes(), nil
+}
+
+// lockedWriter fills a locked buffer of fixed capacity; more is an error
+// rather than a growth that leaves copies of the secret on the heap.
+type lockedWriter struct {
+	b []byte
+	n int
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	if len(p) > len(w.b)-w.n {
+		return 0, errors.New("secret key larger than the locked buffer")
+	}
+	w.n += copy(w.b[w.n:], p)
+	return len(p), nil
+}
+
+type limitedWriter struct {
+	w io.Writer
+	n int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if l.n <= 0 {
+		return n, nil
+	}
+	if len(p) > l.n {
+		p = p[:l.n]
+	}
+	l.n -= len(p)
+	_, err := l.w.Write(p)
+	return n, err
+}
+
+// readLimited reads a file of at most max bytes.
+func readLimited(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("%s: more than %d bytes", path, max)
+	}
+	return data, nil
+}

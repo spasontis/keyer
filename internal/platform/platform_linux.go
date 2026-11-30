@@ -177,6 +177,8 @@ func (linuxPlatform) Tools() closer.Tools {
 	var t closer.Tools
 	t.SSH, _ = systemTool("ssh")
 	t.SSHAdd, _ = systemTool("ssh-add")
+	t.GPG, _ = systemTool("gpg")
+	t.GPGConf, _ = systemTool("gpgconf")
 	return t
 }
 

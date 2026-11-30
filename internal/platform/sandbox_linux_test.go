@@ -116,7 +116,7 @@ func (a *sbAuth) logged() {
 	n := a.calls
 	b, _ := os.ReadFile(a.journalPath)
 	logged := 0
-	for _, ev := range []string{journal.OpenRequest, journal.CheckRequest} {
+	for _, ev := range []string{journal.OpenRequest, journal.CheckRequest, journal.GPGRequest} {
 		logged += bytes.Count(b, []byte(`"event":"`+ev+`"`))
 	}
 	if logged < n {

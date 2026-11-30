@@ -259,7 +259,7 @@ func (p *fakePlatform) Locker() (closer.Locker, error) {
 }
 func (p *fakePlatform) Runner() closer.Runner { return recRunner{p.r} }
 func (p *fakePlatform) Tools() closer.Tools {
-	return closer.Tools{SSH: fk("ssh"), SSHAdd: fk("ssh-add")}
+	return closer.Tools{SSH: fk("ssh"), SSHAdd: fk("ssh-add"), GPG: fk("gpg"), GPGConf: fk("gpgconf")}
 }
 func (p *fakePlatform) IPC() (ipc.Guard, error) {
 	// Tests only: the peer is not checked.

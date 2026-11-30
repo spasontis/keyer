@@ -82,6 +82,13 @@ const (
 	IDFile       = ".keyer-id"
 	SettingsDir  = ".keyer"
 	SettingsFile = "settings.json"
+	// GPGDir is the GnuPG home of the derived OpenPGP key inside the vault:
+	// the secret key gpg-agent stores there is encrypted at rest with the
+	// vault, and a short name keeps the agent socket path within sun_path.
+	GPGDir = "gpg"
+	// GPGRecipientsFile holds the armored public keys gpg open imports:
+	// the recipients of the encrypted repositories.
+	GPGRecipientsFile = "gpg-recipients.asc"
 )
 
 // HeaderPath is the keyer.json path.
@@ -93,6 +100,14 @@ func (s Spec) MountPoint() string { return filepath.Join(s.Root, MountDir) }
 // SettingsPath is the settings file inside an open vault.
 func SettingsPath(mount string) string {
 	return filepath.Join(mount, SettingsDir, SettingsFile)
+}
+
+// GPGHome is the GnuPG home inside an open vault.
+func GPGHome(mount string) string { return filepath.Join(mount, SettingsDir, GPGDir) }
+
+// GPGRecipientsPath is the recipients file inside an open vault.
+func GPGRecipientsPath(mount string) string {
+	return filepath.Join(mount, SettingsDir, GPGRecipientsFile)
 }
 
 // ErrNotImplemented means no backend is available for this OS.

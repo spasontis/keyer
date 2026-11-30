@@ -2,6 +2,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,8 @@ type App struct {
 	Terminal func(f any) bool
 	// Start starts a client argv for keyer run; nil means os/exec, detached.
 	Start func(argv []string) error
+	// RunGPG runs gpg with stdin and returns its stdout; nil means os/exec.
+	RunGPG func(ctx context.Context, argv []string, stdin []byte) ([]byte, error)
 }
 
 // New returns the commands on this OS platform with the process I/O.

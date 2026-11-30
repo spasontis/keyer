@@ -40,6 +40,9 @@ const (
 	SlotChange   = "slot-change"
 	KeyAdd       = "key-add"
 	Init         = "init"
+	GPGRequest   = "gpg-request"
+	GPGOpen      = "gpg-open"
+	GPGClose     = "gpg-close"
 )
 
 // Results.

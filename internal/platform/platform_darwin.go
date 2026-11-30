@@ -4,6 +4,7 @@ package platform
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/spasontis/keyer/internal/closer"
 	"github.com/spasontis/keyer/internal/config"
@@ -81,9 +82,19 @@ func (Darwin) Locker() (closer.Locker, error) { return closer.PMSetLocker{}, nil
 // Runner starts programs without a shell.
 func (Darwin) Runner() closer.Runner { return closer.ExecRunner{} }
 
-// Tools returns the system ssh and ssh-add.
+// DarwinGPGDirs lists the GnuPG directories on macOS in search order:
+// Homebrew on Apple Silicon, Homebrew on Intel, MacPorts, GPG Suite.
+var DarwinGPGDirs = []string{"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/local/MacGPG2/bin"}
+
+// Tools returns the system ssh and ssh-add, and gpg and gpgconf from the
+// first directory that holds both: macOS ships no GnuPG. Without one the
+// GnuPG paths stay empty and keyer gpg open refuses.
 func (Darwin) Tools() closer.Tools {
-	return closer.Tools{SSH: "/usr/bin/ssh", SSHAdd: "/usr/bin/ssh-add"}
+	t := closer.Tools{SSH: "/usr/bin/ssh", SSHAdd: "/usr/bin/ssh-add"}
+	if dir, err := ToolDir(DarwinGPGDirs, "gpg", "gpgconf"); err == nil {
+		t.GPG, t.GPGConf = filepath.Join(dir, "gpg"), filepath.Join(dir, "gpgconf")
+	}
+	return t
 }
 
 // IPC checks the directory and LOCAL_PEERCRED.
