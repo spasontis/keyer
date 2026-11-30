@@ -59,10 +59,11 @@ the built-in default list covers Yubico FIDO devices only.
   after `max_open` minutes open or `idle_close` minutes of user input idle
   time from its settings.
 - `keyer status` — vault and watcher state.
-- `keyer gpg public [--phrase] [--generation <n>]` — print the OpenPGP public
-  key derived from the inserted key (touch) or from a recovery phrase. The
-  same key and phrase give the same key everywhere; nothing is stored. Used
-  as the recipients of a repository encrypted with `git-remote-gcrypt`.
+- `keyer gpg public [--pin|--phrase] [--generation <n>]` — print the
+  OpenPGP public key derived from the inserted key (touch) or from a
+  recovery phrase. The same key and phrase give the same key everywhere;
+  nothing is stored. Used as the recipients of a repository encrypted with
+  `git-remote-gcrypt`.
 - `keyer gpg open <place> [--pin|--phrase] [--generation <n>]` — give the
   derived secret key to a gpg-agent whose GnuPG home is inside the open
   place, and print that home for `GNUPGHOME`. Key removal and `keyer close`

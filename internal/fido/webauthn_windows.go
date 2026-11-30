@@ -28,8 +28,9 @@ import (
 // matches Linux, macOS and browsers.
 //
 // Credentials are not created here: webauthn.dll does not enable hmac-secret
-// for a non-resident credential (libfido2, winhello.c). Create on Linux or
-// macOS and copy the key list file.
+// for a non-resident credential (libfido2, winhello.c). Create the resident
+// credential on Linux or macOS; Discover then finds it on the key without
+// the key list file.
 
 const (
 	waAPIMin = 4 // GET_ASSERTION_OPTIONS v6 and ASSERTION v3 since API version 4
@@ -176,7 +177,7 @@ func (w *WebAuthn) Name() string { return "webauthn.dll" }
 // MakeCredential is not supported on Windows: webauthn.dll does not enable
 // hmac-secret without a resident key.
 func (w *WebAuthn) MakeCredential(context.Context, CredentialRequest) (Credential, error) {
-	return Credential{}, fmt.Errorf("%w: create the credential on Linux or macOS (keyer key add) and copy the key list file", ErrNotImplemented)
+	return Credential{}, fmt.Errorf("%w: create the credential on Linux or macOS (keyer key add); Windows finds it on the key", ErrNotImplemented)
 }
 
 func errorName(hr uintptr) string {
