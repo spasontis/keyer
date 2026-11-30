@@ -215,9 +215,13 @@ func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name str
 	if err := j.Write(journal.Entry{Event: event, Place: name, Slot: label, Cred: credTag(req.CredID)}); err != nil {
 		return nil, fmt.Errorf("journal: %w; key not queried", err)
 	}
-	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
-	defer cancel()
-	return auth.HMACSecret(tctx, req)
+	var out *secret.Buffer
+	err := a.retryFingerprint(ctx, req.PIN, func(tctx context.Context) error {
+		var err error
+		out, err = auth.HMACSecret(tctx, req)
+		return err
+	})
+	return out, err
 }
 
 // unwrapFIDO opens M with a key touch. Resident slots go first: one touch

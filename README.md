@@ -31,7 +31,9 @@ the built-in default list covers Yubico FIDO devices only.
 - `keyer key add <label> [--pin]` — create the resident FIDO2 credential of Keyer on
   the inserted key. Two touches: a probe that refuses a key which already
   holds one, then the creation. `--pin` asks for the PIN instead of the
-  fingerprint in the probe; a failed fingerprint check prints that line. One credential per key, made once; another
+  fingerprint in the probe; a failed fingerprint check prints that line.
+  Every touch request is repeated up to twice after a fingerprint miss:
+  the key checks one finger per request. One credential per key, made once; another
   machine finds it on the key, `keys.json` only maps it to a label. Linux
   and macOS only.
 - `keyer init <place> [<label>] [--pin]` — create a vault: master key, a slot for the

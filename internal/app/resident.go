@@ -84,9 +84,13 @@ func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name
 	if err := j.Write(journal.Entry{Event: event, Place: name, Slot: label}); err != nil {
 		return fido.Discovered{}, fmt.Errorf("journal: %w; key not queried", err)
 	}
-	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
-	defer cancel()
-	return auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin, Accept: accept})
+	var d fido.Discovered
+	err := a.retryFingerprint(ctx, pin, func(tctx context.Context) error {
+		var err error
+		d, err = auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin, Accept: accept})
+		return err
+	})
+	return d, err
 }
 
 // unwrapResident opens M with the one touch that all resident slots share:

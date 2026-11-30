@@ -28,3 +28,24 @@ func TestPINHint(t *testing.T) {
 		t.Fatal("nil error changed")
 	}
 }
+
+func TestFingerprintRetry(t *testing.T) {
+	e := newEnv(t)
+	ctx := ctxT(t)
+	e.p.auth.insert("dev1")
+	e.must(e.a.KeyAdd(ctx, "key-1", false))
+	// Two misses: the third request goes through.
+	e.p.auth.uvMisses = 2
+	e.must(e.a.Init(ctx, "a", "key-1"))
+	// Three misses: refused with the PIN line, no fourth request.
+	e.p.auth.uvMisses = 3
+	calls := e.p.auth.calls
+	err := e.a.Init(ctx, "b", "key-1")
+	if err == nil || !strings.Contains(err.Error(), "keyer init b --pin") {
+		t.Fatalf("three misses: %v", err)
+	}
+	if n := e.p.auth.calls - calls; n != 3 {
+		t.Fatalf("three misses: %d requests, expected 3", n)
+	}
+	e.p.auth.uvMisses = 0
+}

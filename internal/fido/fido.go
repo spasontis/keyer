@@ -203,6 +203,14 @@ func ParseError(stderr []byte) error {
 	return fmt.Errorf("%w: %s", ErrProtocol, line)
 }
 
+// FingerprintMiss reports a fingerprint the key did not match. The key
+// checks one finger per request and counts the miss; the retry is the
+// client's job.
+func FingerprintMiss(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == "FIDO_ERR_UV_INVALID"
+}
+
 // Fallback reports whether to try the next slot or device.
 func Fallback(err error) bool {
 	return errors.Is(err, ErrNoCredentials) || errors.Is(err, ErrNoDevice) || errors.Is(err, ErrNotAccepted)

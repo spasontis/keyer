@@ -56,11 +56,28 @@ type fakeAuth struct {
 	// afterDiscover is called after a resident assertion, outside the lock:
 	// a key swap in the middle of slot add.
 	afterDiscover func()
+	// uvMisses is the number of next requests that end in a fingerprint miss.
+	uvMisses int
+}
+
+// miss spends one planned fingerprint miss.
+func (f *fakeAuth) miss() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uvMisses == 0 {
+		return nil
+	}
+	f.uvMisses--
+	f.calls++
+	return &fido.Error{Code: "FIDO_ERR_UV_INVALID", Err: fido.ErrUVRequired}
 }
 
 func (f *fakeAuth) Discover(_ context.Context, req fido.DiscoverRequest) (fido.Discovered, error) {
 	if f.before != nil {
 		f.before()
+	}
+	if err := f.miss(); err != nil {
+		return fido.Discovered{}, err
 	}
 	d, err := f.discover(req)
 	if f.afterDiscover != nil {
@@ -135,6 +152,9 @@ func (f *fakeAuth) insert(devs ...string) {
 func (f *fakeAuth) HMACSecret(_ context.Context, req fido.AssertRequest) (*secret.Buffer, error) {
 	if f.before != nil {
 		f.before()
+	}
+	if err := f.miss(); err != nil {
+		return nil, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
