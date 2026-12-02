@@ -108,20 +108,29 @@ func decodeChar(c byte) (byte, bool) {
 func ParsePhrase(in []byte) (*secret.Buffer, error) {
 	var vals [phraseChars]byte
 	defer wipe(vals[:])
+	// The reasons name a class and a position, never a character: input is
+	// typed without echo, so a keyboard layout or a dropped character is
+	// otherwise invisible.
 	n := 0
 	for _, c := range in {
 		if c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 			continue
 		}
+		if c >= 0x80 {
+			return nil, fmt.Errorf("%w: a non-Latin character after %d characters: switch the keyboard layout to Latin", ErrPhrase, n)
+		}
 		v, ok := decodeChar(c)
-		if !ok || n == phraseChars {
-			return nil, ErrPhrase
+		if !ok {
+			return nil, fmt.Errorf("%w: character %d is not in the phrase alphabet", ErrPhrase, n+1)
+		}
+		if n == phraseChars {
+			return nil, fmt.Errorf("%w: more than %d characters", ErrPhrase, phraseChars)
 		}
 		vals[n] = v
 		n++
 	}
 	if n != phraseChars {
-		return nil, ErrPhrase
+		return nil, fmt.Errorf("%w: %d characters typed, %d expected (hyphens and spaces are not counted)", ErrPhrase, n, phraseChars)
 	}
 	var bits [18]byte
 	defer wipe(bits[:])
@@ -135,7 +144,7 @@ func ParsePhrase(in []byte) (*secret.Buffer, error) {
 	}
 	got := uint16(bits[16])<<4 | uint16(bits[17])>>4
 	if bits[17]&0x0f != 0 || got != phraseCheck(bits[:16]) {
-		return nil, ErrPhrase
+		return nil, fmt.Errorf("%w: %d characters, but the check failed: a character is mistyped", ErrPhrase, phraseChars)
 	}
 	e := secret.New(PhraseEntropy)
 	copy(e.Bytes(), bits[:16])

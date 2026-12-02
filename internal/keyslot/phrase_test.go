@@ -2,6 +2,7 @@ package keyslot
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -99,4 +100,38 @@ func FuzzParsePhrase(f *testing.F) {
 			t.Fatalf("canonical text not parsed: %v", err)
 		}
 	})
+}
+
+func TestParsePhraseReasons(t *testing.T) {
+	text, e, err := NewPhrase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer text.Destroy()
+	defer e.Destroy()
+	good := string(text.Bytes())
+	flip := []byte(good)
+	if flip[0] == 'A' {
+		flip[0] = 'B'
+	} else {
+		flip[0] = 'A'
+	}
+	for _, c := range []struct{ in, want string }{
+		{"\xd1\x84\xd1\x8b", "keyboard layout"},
+		{good[:10], "characters typed"},
+		{good + "A", "more than"},
+		{"U" + good[1:], "not in the phrase alphabet"},
+	} {
+		_, err := ParsePhrase([]byte(c.in))
+		if !errors.Is(err, ErrPhrase) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q: %v, expected %q", c.want, err, c.want)
+		}
+		if err != nil && strings.Contains(err.Error(), good[:4]) {
+			t.Errorf("%q: the error shows the phrase", c.want)
+		}
+	}
+	// One changed character: either the alphabet check or the check bits.
+	if _, err := ParsePhrase(flip); !errors.Is(err, ErrPhrase) {
+		t.Errorf("mistyped character: %v", err)
+	}
 }
