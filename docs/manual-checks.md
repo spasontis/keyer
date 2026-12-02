@@ -360,6 +360,12 @@ the SSH agent is not cleared.
 5. `keyer open test` from a script (stdin from `/dev/null`).
    Expected: a card `test`, no notification on top of it; green after the
    touch. With the panel stopped: the notification, as in §2.5.
+6. Touch rule. Run `fido2-assert -G` by hand against the key without a
+   panel request (any assertion input).
+   Expected: the LED blinks and the panel shows no card — this is the case
+   where the user does not touch; the command fails on the key timeout.
+   If a coding agent runs on the machine, the same command from the agent
+   is refused by its pre-command hook (design §12.1).
 
 ### 2.6. OpenPGP key
 
