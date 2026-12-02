@@ -172,6 +172,7 @@ type Image struct {
 	Path      string   // image-path
 	Disk      string   // whole-disk device of the image (/dev/diskN), for detach
 	Mounts    []string // partition mount-point values
+	MountDevs []string // dev-entry of the partition at Mounts[i] (/dev/diskNsM)
 	Encrypted bool     // image-encrypted; a missing key counts as false
 }
 
@@ -213,6 +214,7 @@ func ParseInfo(v any) ([]Image, error) {
 			}
 			if mp, ok := em["mount-point"].(string); ok && mp != "" {
 				img.Mounts = append(img.Mounts, mp)
+				img.MountDevs = append(img.MountDevs, dev)
 			}
 		}
 		if img.Path == "" || img.Disk == "" {
@@ -256,6 +258,17 @@ func (img Image) CheckOwn(bundle string, canon func(string) string) error {
 		return fmt.Errorf("disk image %s is not encrypted", img.Path)
 	}
 	return nil
+}
+
+// DevAt returns the device of the partition mounted at mount, or "".
+func (img Image) DevAt(mount string, canon func(string) string) string {
+	m := canon(mount)
+	for i, mp := range img.Mounts {
+		if canon(mp) == m && i < len(img.MountDevs) {
+			return img.MountDevs[i]
+		}
+	}
+	return ""
 }
 
 // MountedAt reports whether a partition of the image is mounted at mount.

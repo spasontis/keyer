@@ -176,3 +176,33 @@ func TestCodeDirRuntimeRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestTrustedRefusesLinkInUserDir(t *testing.T) {
+	// The attack: a link in a directory the user can write points at a
+	// root-owned system program, passes a check of its target, and is
+	// pointed at another program after the check. The link and its
+	// directory must pass too.
+	if err := Trusted("/usr/bin/true"); err != nil {
+		t.Fatalf("/usr/bin/true: %v", err)
+	}
+	l := filepath.Join(t.TempDir(), "fido2-assert")
+	if err := os.Symlink("/usr/bin/true", l); err != nil {
+		t.Fatal(err)
+	}
+	if err := Trusted(l); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("link in a user directory to a root-owned program: %v", err)
+	}
+	// Relative link hops resolve against the directory of the link.
+	owners := map[uint32]bool{0: true, uint32(os.Getuid()): true}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../../../../../../../../../../usr/bin/true", filepath.Join(dir, "rel")); err != nil {
+		t.Fatal(err)
+	}
+	real, err := resolveOwned(filepath.Join(dir, "rel"), owners)
+	if err != nil || real != "/usr/bin/true" {
+		t.Fatalf("relative link: %q %v", real, err)
+	}
+}

@@ -120,6 +120,12 @@ func TestParseInfo(t *testing.T) {
 	if !imgs[0].Encrypted || imgs[1].Encrypted {
 		t.Fatalf("image-encrypted: %v %v", imgs[0].Encrypted, imgs[1].Encrypted)
 	}
+	if d := imgs[0].DevAt(sMount, ident); d != "/dev/disk5s1" {
+		t.Fatalf("device at the mount point: %q", d)
+	}
+	if d := imgs[0].DevAt("/elsewhere", ident); d != "" {
+		t.Fatalf("device elsewhere: %q", d)
+	}
 }
 
 func TestImageCheckOwn(t *testing.T) {

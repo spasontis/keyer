@@ -196,18 +196,37 @@ func (s *Sparsebundle) State(ctx context.Context) (State, error) {
 		}
 		return StateClosed, nil
 	}
+	var at []Image
 	for _, img := range imgs {
-		if img.MountedAt(s.mount, canonPath) && mi.Mounted {
-			if err := img.CheckOwn(s.bundle, canonPath); err != nil {
-				return StateFail, err
-			}
-			if err := checkMounted(s.mount); err != nil {
-				return StateFail, err
-			}
-			return StateOpen, nil
+		if img.MountedAt(s.mount, canonPath) {
+			at = append(at, img)
 		}
 	}
-	return StateFail, fmt.Errorf("disk image %s attached outside the mount point %s", s.bundle, s.mount)
+	if len(at) == 0 || !mi.Mounted {
+		return StateFail, fmt.Errorf("disk image %s attached outside the mount point %s", s.bundle, s.mount)
+	}
+	return checkTop(at, mi, s.bundle, s.mount)
+}
+
+// checkTop decides Open for the images hdiutil lists at the mount point and
+// the file system statfs sees there: exactly one image, the vault image
+// (CheckOwn), and its partition is the mounted device. A second mount on
+// top of the vault would otherwise pass as the vault while clients write
+// to it.
+func checkTop(at []Image, mi MountInfo, bundle, mount string) (State, error) {
+	if len(at) != 1 {
+		return StateFail, fmt.Errorf("%d disk images mounted at %s", len(at), mount)
+	}
+	if err := at[0].CheckOwn(bundle, canonPath); err != nil {
+		return StateFail, err
+	}
+	if dev := at[0].DevAt(mount, canonPath); dev == "" || dev != mi.From {
+		return StateFail, fmt.Errorf("%s: mounted from %s, not from the vault image partition %s", mount, mi.From, dev)
+	}
+	if err := checkMounted(mount); err != nil {
+		return StateFail, err
+	}
+	return StateOpen, nil
 }
 
 // Create creates a new disk image and a closed mount point. An existing image is refused.
@@ -263,7 +282,10 @@ func (s *Sparsebundle) Open(ctx context.Context, password []byte) error {
 	// written to it.
 	if st, err := s.State(ctx); st != StateOpen {
 		s.cleanup()
-		return fmt.Errorf("after attach: %v", err)
+		if err == nil {
+			err = fmt.Errorf("state %v", st)
+		}
+		return fmt.Errorf("after attach: %w", err)
 	}
 	if err := markNeverIndex(s.mount); err != nil {
 		s.cleanup()

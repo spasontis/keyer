@@ -212,3 +212,26 @@ func TestNewSparsebundleRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckTopRefuses(t *testing.T) {
+	const bundle, mount = "/r/work/cipher.sparsebundle", "/r/work/mnt"
+	own := Image{Path: bundle, Disk: "/dev/disk4", Mounts: []string{mount}, MountDevs: []string{"/dev/disk4s1"}, Encrypted: true}
+	plain := Image{Path: "/tmp/plain.sparsebundle", Disk: "/dev/disk6", Mounts: []string{mount}, MountDevs: []string{"/dev/disk6s1"}}
+	mi := MountInfo{Mounted: true, FSType: "apfs", From: "/dev/disk4s1"}
+	for name, c := range map[string]struct {
+		at   []Image
+		mi   MountInfo
+		want string
+	}{
+		"plain image stacked on the vault":  {[]Image{own, plain}, MountInfo{Mounted: true, From: "/dev/disk6s1"}, "2 disk images"},
+		"foreign image alone":               {[]Image{plain}, MountInfo{Mounted: true, From: "/dev/disk6s1"}, "foreign disk image"},
+		"another file system on top":        {[]Image{own}, MountInfo{Mounted: true, From: "/dev/disk7s1"}, "not from the vault image partition"},
+		"vault image without its partition": {[]Image{{Path: bundle, Disk: "/dev/disk4", Mounts: []string{mount}, Encrypted: true}}, mi, "not from the vault image partition"},
+		"no image":                          {nil, mi, "0 disk images"},
+	} {
+		st, err := checkTop(c.at, c.mi, bundle, mount)
+		if st != StateFail || err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v %v", name, st, err)
+		}
+	}
+}

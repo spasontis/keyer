@@ -86,9 +86,9 @@ func (Darwin) Locker() (closer.Locker, error) { return closer.PMSetLocker{}, nil
 func (Darwin) Runner() closer.Runner { return closer.ExecRunner{} }
 
 // DarwinGPGDirs lists the GnuPG directories on macOS in search order:
-// MacPorts, GPG Suite, then Homebrew on Apple Silicon and on Intel (refused
-// while owned by the user).
-var DarwinGPGDirs = []string{"/opt/local/bin", "/usr/local/MacGPG2/bin", "/opt/homebrew/bin", "/usr/local/bin"}
+// MacPorts, GPG Suite; both install as root. Homebrew installs into a
+// prefix the user owns and is not searched.
+var DarwinGPGDirs = []string{"/opt/local/bin", "/usr/local/MacGPG2/bin"}
 
 // gpgNames are the GnuPG programs that must be owned by root: gpg reads the
 // derived secret key from stdin, gpg-agent (started by gpg from its own
@@ -121,7 +121,7 @@ func toolDir(dirs, names []string, trusted func(string) error) (string, error) {
 		}
 		return dir, nil
 	}
-	return "", fmt.Errorf("%s owned by root not found: %w", strings.Join(names, ", "), errors.Join(errs...))
+	return "", fmt.Errorf("%s owned by root not found (MacPorts: sudo port install gnupg2; Homebrew is owned by the user and not used): %w", strings.Join(names, ", "), errors.Join(errs...))
 }
 
 // Tools returns the system ssh and ssh-add, and gpg and gpgconf from the

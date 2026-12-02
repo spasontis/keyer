@@ -20,12 +20,14 @@ var ErrUnsafe = errors.New("not owned by root or writable by group or others")
 // maxLibs bounds the library walk.
 const maxLibs = 256
 
-// Trusted checks the program at path: after resolving links it is a regular
-// executable, it, every Mach-O library it loads (recursively) and every
-// directory up to / are owned by root and not writable by group or others.
-// Libraries under /usr/lib and /System are part of the signed system volume
-// and the dyld shared cache, and are not on disk to check. A library named
-// through @rpath, @loader_path or @executable_path is refused: where it
+// Trusted checks the program at path: it is a regular executable, and it,
+// every Mach-O library it loads (recursively) and every directory up to /
+// are owned by root and not writable by group or others. Links are checked
+// hop by hop: each link and the directories that hold it pass the same test,
+// so the path the caller runs cannot be pointed elsewhere after the check.
+// Libraries under /usr/lib and /System/Library are part of the signed system
+// volume and the dyld shared cache, and are not on disk to check. A library
+// named through @rpath, @loader_path or @executable_path is refused: where it
 // resolves to depends on load commands this check does not follow.
 func Trusted(path string) error {
 	return check(path, map[uint32]bool{0: true})
@@ -40,8 +42,46 @@ func check(path string, owners map[uint32]bool) error {
 	return checkFile(path, owners, seen, true)
 }
 
+// maxHops bounds the links followed for one path.
+const maxHops = 40
+
+// resolveOwned follows the links of p one hop at a time. For every hop the
+// path itself (a link or the final file) and the directories above it, both
+// as written and with their own links resolved, pass ownedChain. It returns
+// the final path.
+func resolveOwned(p string, owners map[uint32]bool) (string, error) {
+	for hop := 0; hop < maxHops; hop++ {
+		if err := ownedChain(p, owners); err != nil {
+			return "", err
+		}
+		dir, err := filepath.EvalSymlinks(filepath.Dir(p))
+		if err != nil {
+			return "", err
+		}
+		if err := ownedChain(dir, owners); err != nil {
+			return "", err
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return filepath.Join(dir, filepath.Base(p)), nil
+		}
+		t, err := os.Readlink(p)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(t) {
+			t = filepath.Join(filepath.Dir(p), t)
+		}
+		p = filepath.Clean(t)
+	}
+	return "", fmt.Errorf("%s: more than %d links", p, maxHops)
+}
+
 func checkFile(path string, owners map[uint32]bool, seen map[string]bool, exe bool) error {
-	real, err := filepath.EvalSymlinks(path)
+	real, err := resolveOwned(path, owners)
 	if err != nil {
 		return err
 	}
@@ -61,9 +101,6 @@ func checkFile(path string, owners map[uint32]bool, seen map[string]bool, exe bo
 	}
 	if exe && fi.Mode().Perm()&0o111 == 0 {
 		return fmt.Errorf("%s is not executable", real)
-	}
-	if err := ownedChain(real, owners); err != nil {
-		return err
 	}
 	libs, err := imports(real)
 	if err != nil {
@@ -248,7 +285,7 @@ func libsToCheck(names []string) ([]string, error) {
 	var out []string
 	for _, n := range names {
 		switch {
-		case strings.HasPrefix(n, "/usr/lib/"), strings.HasPrefix(n, "/System/"):
+		case strings.HasPrefix(n, "/usr/lib/"), strings.HasPrefix(n, "/System/Library/"):
 		case strings.HasPrefix(n, "@"):
 			return nil, fmt.Errorf("library %s: relative library paths are not checked", n)
 		case !filepath.IsAbs(n):

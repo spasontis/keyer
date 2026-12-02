@@ -118,16 +118,21 @@ process can replace the watcher or read memory.
   OpenPGP secret key from stdin and `gpg-agent` keeps it. A process of the
   same user that can overwrite one of them, a library it loads or a
   directory on the way captures every later secret, whatever the
-  cryptography. So on macOS each of them passes `internal/toolcheck`:
-  after resolving links the program, every library it loads (all library
-  load commands, recursively; `/usr/lib` and `/System` are the sealed
-  system volume) and every directory up to `/` are owned by root and not
-  writable by group or others; a library through `@rpath`,
+  cryptography. So on macOS each of them passes `internal/toolcheck`: the
+  program, every library it loads (all library load commands, recursively;
+  `/usr/lib` and `/System/Library` are the sealed system volume) and every
+  directory up to `/` are owned by root and not writable by group or
+  others. Links are followed one hop at a time and each link with its
+  directories passes the same test: the path Keyer runs is the path that
+  was checked, not only its final target. A library through `@rpath`,
   `@loader_path` or `@executable_path` is refused. Linux already takes
   them from root-owned system directories.
-- Homebrew installs into a prefix owned by the user and is refused; MacPorts
-  (`sudo port install libfido2 gnupg2`) or GPG Suite install as root.
-  `keyer check` names the directory or the reason.
+- Only MacPorts (`sudo port install libfido2 gnupg2`) and, for GnuPG, GPG
+  Suite are searched; both install as root. Homebrew installs into a prefix
+  owned by the user and is not searched. `keyer check` names the directory
+  or the reason.
+- Not checked: ACL entries. A root-owned directory with an ACL that lets
+  the user add files would pass; only root can set one.
 - `gpg` gets the caller environment without `DYLD_*` and `LD_*`: neither
   `gpg` nor `gpg-agent` has the hardened runtime. The libfido2 tools get
   `LC_ALL=C` only; `hdiutil` and the other `/usr/bin` programs are platform
@@ -599,9 +604,8 @@ of any place in the plan the screen is locked once before the first group.
   SIGHUP, like SIGINT and SIGTERM, cancels the command with cleanup.
 - Paths of `ssh`, `ssh-add`, `loginctl`, `fusermount3`, `hdiutil`, `gpg`,
   `gpgconf` are absolute, from platform defaults (macOS: `gpg` and
-  `gpgconf` from the first of MacPorts, GPG Suite, Homebrew where `gpg`,
-  `gpgconf` and `gpg-agent` are owned by root, §2.5); tests substitute
-  their own.
+  `gpgconf` from the first of MacPorts, GPG Suite where `gpg`, `gpgconf`
+  and `gpg-agent` are owned by root, §2.5); tests substitute their own.
 - Step 4a runs before the first unmount attempt, within the vault's own
   10 s, so `closer.MaxDuration` is unchanged. The agent is stopped first,
   then the home is removed: the derived secret key leaves the agent memory
@@ -835,8 +839,9 @@ RAM extraction.
   close (§5.3).
 - The watcher registers only a vault it can see itself (§5.3).
 - A foreign or unencrypted volume at the mount point is FAILED, not open:
-  Linux checks the mount source, macOS the image path and `image-encrypted`
-  (§3.4).
+  Linux checks the mount source, macOS the image path, `image-encrypted`,
+  exactly one image at the mount point and its partition as the device
+  statfs sees there, so a second mount on top is FAILED too (§3.4).
 - Programs that see secrets are owned by root with their libraries and
   directories (§2.5); on macOS Keyer itself is installed owned by root under
   `/opt/keyer/bin`, signed with the hardened runtime (dyld ignores `DYLD_*`,
