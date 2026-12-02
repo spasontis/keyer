@@ -837,6 +837,11 @@ RAM extraction.
 - A foreign or unencrypted volume at the mount point is FAILED, not open:
   Linux checks the mount source, macOS the image path and `image-encrypted`
   (§3.4).
+- Programs that see secrets are owned by root with their libraries and
+  directories (§2.5); on macOS Keyer itself is installed owned by root under
+  `/opt/keyer/bin`, signed with the hardened runtime (dyld ignores `DYLD_*`,
+  verified), and its launchd agents are in `/Library/LaunchAgents`; `keyer
+  check` reports all three (README, "Install on macOS").
 - In-process secrets: locked, zeroed, never passed through standard library
   buffers that are not zeroed (§8).
 - Empty mount point at mode 0500, also after an interrupted open (§6.2).
@@ -871,6 +876,16 @@ model assumption does not hold.
 - Copies in registers and on the stack, in the memory of vault backends and
   libfido2 tools (§8).
 - Linux: the GNOME keyring stays unlocked (§6.2).
+- A process of the same user is limited, not stopped. It reads an open vault
+  directly; it can post a request panel card for its own assertion (the
+  socket accepts any process of the user, §3.6); it can stop the watcher
+  with `SIGSTOP`, which also freezes the in-process watchdog, or with
+  `launchctl bootout`, and nothing then closes on key removal; it can change
+  shell startup files so that `keyer` typed in a terminal resolves to
+  another program (launchers call the full path). What it cannot do is take
+  `M`, the hmac-secret output or the OpenPGP key from a program that runs
+  them, while Keyer, the tools and the launchd agents are owned by root
+  (§2.5).
 - OpenPGP key (§13): while it is in the agent, the secret key file in
   `<mnt>/.keyer/gpg/private-keys-v1.d` has no passphrase. It is encrypted at
   rest with the vault, removed by the close sequence, and replaced at the

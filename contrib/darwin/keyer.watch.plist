@@ -5,9 +5,11 @@
   session. The paths are fictitious: replace /opt/keyer/bin/keyer and
   /Users/example with real ones. launchd does not expand ~ or variables.
 
-  Install without administrator rights:
-    cp keyer.watch.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keyer.watch.plist
+  Install owned by root, so that no process of the user can point the agent
+  at another program (README, "Install on macOS"); the agent still runs as
+  the user:
+    sudo install -o root -g wheel -m 0644 keyer.watch.plist /Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/keyer.watch.plist
   Stop (the watcher closes all vaults on stop):
     launchctl bootout gui/$(id -u)/keyer.watch
 

@@ -295,12 +295,25 @@ the SSH agent is not cleared.
    closed.
    Expected: `keyer status` shows FAILED for the place, `keyer open` refuses
    until `keyer close test`.
+5. With `test` closed, mount an unencrypted image at its mount point:
+   `hdiutil create -size 20m -fs APFS -volname x /tmp/plain.sparsebundle`,
+   `chmod 700 mnt`, `hdiutil attach -mountpoint mnt /tmp/plain.sparsebundle`,
+   then copy `.keyer-id` from an earlier open into it.
+   Expected: `keyer status` shows FAILED ("foreign disk image"), `keyer run
+   test/<client>` starts nothing. `keyer close test` detaches it. The same
+   with the bundle moved aside and `/tmp/plain.sparsebundle` copied to
+   `cipher.sparsebundle`: `keyer open test` fails "not encrypted" after the
+   touch and leaves the image detached.
 
 ### 2.3. Watcher and removal
 
-1. Adjust the paths in `contrib/darwin/keyer.watch.plist`, load it:
-   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keyer.watch.plist`.
-   Expected: `keyer status` shows "running, key inserted".
+1. Install Keyer as in README "Install on macOS", adjust the paths in
+   `contrib/darwin/keyer.watch.plist`, install it to `/Library/LaunchAgents`
+   owned by root and load it:
+   `launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/keyer.watch.plist`.
+   Expected: `keyer status` shows "running, key inserted"; `keyer check`
+   prints `keyer program: /opt/keyer/bin/keyer, owned by root, hardened
+   runtime`.
 2. Open `test`, start the fake client, remove the key.
    Expected within 1–5 s: the client is terminated, the disk image is
    detached (`hdiutil info` is empty), `ssh-add -l` is empty, the display is

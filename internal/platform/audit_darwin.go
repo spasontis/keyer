@@ -5,17 +5,20 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/spasontis/keyer/internal/closer"
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/secret"
+	"github.com/spasontis/keyer/internal/toolcheck"
 )
 
 // Audit checks memory locking, swap encryption (sysctl vm.swapusage), the
-// password after display sleep (sysadminctl -screenLock status) and that the
-// libfido2 tools and GnuPG are owned by root (toolcheck).
+// password after display sleep (sysadminctl -screenLock status), that the
+// libfido2 tools and GnuPG are owned by root (toolcheck), and that this
+// program is owned by root and signed with the hardened runtime.
 func (Darwin) Audit(ctx context.Context) []Finding {
 	var out []Finding
 	lim := memlockLimit()
@@ -46,6 +49,7 @@ func (Darwin) Audit(ctx context.Context) []Finding {
 	} else {
 		out = append(out, Finding{What: "GnuPG", OK: dir + ", owned by root with its libraries"})
 	}
+	out = append(out, selfFinding())
 	out = append(out, Finding{What: "key removal", Warn: "no IOKit events: removal is detected by a 1 s poll counting listed devices; replacing a key with another listed device faster than the poll is not detected"})
 	return out
 }
@@ -76,3 +80,27 @@ func swapEncrypted() (bool, error) {
 }
 
 var _ Auditor = Darwin{}
+
+// selfFinding checks the running Keyer program. It handles M and every
+// secret derived from it: a copy the user's processes can overwrite, or one
+// that loads DYLD_INSERT_LIBRARIES, gives them all. A replaced program
+// would not report itself, so this check guards an installed program
+// against a later mistake, not against a replacement.
+func selfFinding() Finding {
+	const what = "keyer program"
+	exe, err := os.Executable()
+	if err != nil {
+		return Finding{What: what, Err: err}
+	}
+	if err := toolcheck.Trusted(exe); err != nil {
+		return Finding{What: what, Err: fmt.Errorf("%w; install it owned by root (sudo install -o root -g wheel -m 0555)", err)}
+	}
+	ok, err := toolcheck.HardenedRuntime(exe)
+	if err != nil {
+		return Finding{What: what, Err: err}
+	}
+	if !ok {
+		return Finding{What: what, Err: fmt.Errorf("%s: not signed with the hardened runtime (codesign -f -s - -o runtime)", exe)}
+	}
+	return Finding{What: what, OK: exe + ", owned by root, hardened runtime"}
+}

@@ -6,6 +6,7 @@ import (
 	"debug/macho"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,6 +156,91 @@ func dylibLoads(f *macho.File) ([]string, error) {
 		out = append(out, string(name))
 	}
 	return out, nil
+}
+
+// Code signature layout (xnu osfmk/kern/cs_blobs.h); the blobs are big-endian.
+const (
+	lcCodeSignature  = 0x1d
+	csMagicSuperBlob = 0xfade0cc0
+	csMagicCodeDir   = 0xfade0c02
+	csSlotCodeDir    = 0
+	csRuntime        = 0x10000
+	maxSignature     = 16 << 20
+)
+
+// HardenedRuntime reports whether the Mach-O program at path is signed with
+// the hardened runtime (CS_RUNTIME in the code directory flags): dyld then
+// ignores DYLD_* variables, and another process of the user cannot load code
+// into it. For a universal binary every architecture must have it.
+func HardenedRuntime(path string) (bool, error) {
+	r, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	if ff, err := macho.NewFatFile(r); err == nil {
+		for _, a := range ff.Arches {
+			ok, err := runtimeFlag(a.File, r, int64(a.Offset))
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	f, err := macho.NewFile(r)
+	if err != nil {
+		return false, fmt.Errorf("not a Mach-O file: %w", err)
+	}
+	return runtimeFlag(f, r, 0)
+}
+
+// runtimeFlag reads the code directory flags of one architecture that
+// starts at base in r. An unsigned file is false without an error.
+func runtimeFlag(f *macho.File, r io.ReaderAt, base int64) (bool, error) {
+	var off, size uint32
+	for _, l := range f.Loads {
+		raw := l.Raw()
+		if len(raw) >= 16 && f.ByteOrder.Uint32(raw[0:4]) == lcCodeSignature {
+			off, size = f.ByteOrder.Uint32(raw[8:12]), f.ByteOrder.Uint32(raw[12:16])
+		}
+	}
+	if size == 0 {
+		return false, nil
+	}
+	if size > maxSignature {
+		return false, errors.New("code signature too large")
+	}
+	sig := make([]byte, size)
+	// dataoff is relative to the start of this architecture.
+	if _, err := r.ReadAt(sig, base+int64(off)); err != nil {
+		return false, fmt.Errorf("code signature: %w", err)
+	}
+	return codeDirRuntime(sig)
+}
+
+// codeDirRuntime parses a code signature super blob and returns the
+// CS_RUNTIME flag of its code directory.
+func codeDirRuntime(sig []byte) (bool, error) {
+	be := func(b []byte) uint32 { return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]) }
+	if len(sig) < 12 || be(sig[0:4]) != csMagicSuperBlob {
+		return false, errors.New("code signature: not a super blob")
+	}
+	n := be(sig[8:12])
+	if n > 64 || 12+int(n)*8 > len(sig) {
+		return false, errors.New("code signature: bad blob count")
+	}
+	for i := 0; i < int(n); i++ {
+		e := sig[12+i*8:]
+		if be(e[0:4]) != csSlotCodeDir {
+			continue
+		}
+		o := int(be(e[4:8]))
+		if o < 0 || o+16 > len(sig) || be(sig[o:o+4]) != csMagicCodeDir {
+			return false, errors.New("code signature: bad code directory")
+		}
+		return be(sig[o+12:o+16])&csRuntime != 0, nil
+	}
+	return false, errors.New("code signature: no code directory")
 }
 
 // libsToCheck drops system libraries and refuses relative ones.

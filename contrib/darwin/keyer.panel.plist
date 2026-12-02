@@ -5,10 +5,13 @@
   paths are fictitious: replace /opt/keyer/bin with the real directory.
   launchd does not expand ~ or variables.
 
-  Build and install without administrator rights:
-    swiftc -O -o /opt/keyer/bin/keyer-panel contrib/darwin/panel/KeyerPanel.swift
-    cp keyer.panel.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/keyer.panel.plist
+  Build and install owned by root, next to keyer (README, "Install on
+  macOS"); the agent still runs as the user:
+    swiftc -O -o keyer-panel contrib/darwin/panel/KeyerPanel.swift
+    codesign -f -s - -o runtime keyer-panel
+    sudo install -o root -g wheel -m 0555 keyer-panel /opt/keyer/bin/
+    sudo install -o root -g wheel -m 0644 keyer.panel.plist /Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/keyer.panel.plist
   Stop (nothing closes, the panel holds no state):
     launchctl bootout gui/$(id -u)/keyer.panel
 -->

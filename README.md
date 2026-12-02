@@ -103,6 +103,26 @@ load).
     GOOS=darwin GOARCH=arm64 go build ./cmd/keyer
     GOOS=windows GOARCH=amd64 go build ./cmd/keyer
 
+## Install on macOS
+
+Keyer handles the vault master key, and the libfido2 tools and GnuPG see
+the secrets derived from it. Each of them is installed owned by root, so
+that no process of the user can replace it, and Keyer is signed with the
+hardened runtime, so that `DYLD_INSERT_LIBRARIES` cannot load code into it:
+
+    sudo port install libfido2 gnupg2
+    go build -o keyer ./cmd/keyer
+    codesign -f -s - -o runtime keyer
+    sudo install -d -o root -g wheel -m 0755 /opt/keyer/bin
+    sudo install -o root -g wheel -m 0555 keyer /opt/keyer/bin/
+
+The launchd agents go to `/Library/LaunchAgents`, owned by root
+(`contrib/darwin/*.plist`). Call Keyer by its full path in launchers and
+scripts: a name looked up in `PATH` resolves through shell startup files
+the user's processes can change. `keyer check` reports each of these:
+`keyer program`, `libfido2 tools`, `GnuPG`. Homebrew installs into a
+prefix owned by the user and is refused for the tools.
+
 ## Development
 
     git config core.hooksPath .githooks

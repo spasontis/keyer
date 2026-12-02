@@ -5,6 +5,7 @@ package toolcheck
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -127,5 +128,51 @@ func TestDylibLoadsHomebrew(t *testing.T) {
 	}
 	if err := Trusted(p); !errors.Is(err, ErrUnsafe) {
 		t.Fatalf("Homebrew tool: %v", err)
+	}
+}
+
+func TestHardenedRuntime(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "prog")
+	if err := os.WriteFile(p, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sign := func(args ...string) {
+		t.Helper()
+		out, err := exec.Command("/usr/bin/codesign", append([]string{"-f", "-s", "-"}, append(args, p)...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("codesign: %v %s", err, out)
+		}
+	}
+	// The Go linker signs ad hoc without the runtime flag.
+	sign()
+	if ok, err := HardenedRuntime(p); err != nil || ok {
+		t.Fatalf("ad hoc: %v %v", ok, err)
+	}
+	sign("-o", "runtime")
+	if ok, err := HardenedRuntime(p); err != nil || !ok {
+		t.Fatalf("runtime: %v %v", ok, err)
+	}
+	s := filepath.Join(t.TempDir(), "script")
+	if err := os.WriteFile(s, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := HardenedRuntime(s); err == nil {
+		t.Fatal("script accepted")
+	}
+}
+
+func TestCodeDirRuntimeRejects(t *testing.T) {
+	for _, sig := range [][]byte{nil, make([]byte, 12), {0xfa, 0xde, 0x0c, 0xc0, 0, 0, 0, 12, 0xff, 0, 0, 0}} {
+		if _, err := codeDirRuntime(sig); err == nil {
+			t.Errorf("%x accepted", sig)
+		}
 	}
 }
