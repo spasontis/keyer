@@ -117,6 +117,28 @@ func TestParseInfo(t *testing.T) {
 	if m := MatchImages(imgs, "/other/cipher.sparsebundle", "/other/mnt", ident); len(m) != 0 {
 		t.Fatalf("foreign: %+v", m)
 	}
+	if !imgs[0].Encrypted || imgs[1].Encrypted {
+		t.Fatalf("image-encrypted: %v %v", imgs[0].Encrypted, imgs[1].Encrypted)
+	}
+}
+
+func TestImageCheckOwn(t *testing.T) {
+	own := Image{Path: sBundle, Disk: "/dev/disk4", Mounts: []string{sMount}, Encrypted: true}
+	if err := own.CheckOwn(sBundle, ident); err != nil {
+		t.Fatalf("own image: %v", err)
+	}
+	// hdiutil attaches an unencrypted image whatever -stdinpass gives, and
+	// the .keyer-id label is public: either case would pass as the vault.
+	plain := own
+	plain.Encrypted = false
+	if err := plain.CheckOwn(sBundle, ident); err == nil || !strings.Contains(err.Error(), "not encrypted") {
+		t.Fatalf("unencrypted: %v", err)
+	}
+	foreign := own
+	foreign.Path = "/Users/example/Downloads/other.sparsebundle"
+	if err := foreign.CheckOwn(sBundle, ident); err == nil || !strings.Contains(err.Error(), "foreign disk image") {
+		t.Fatalf("foreign: %v", err)
+	}
 }
 
 func TestParsePlistValues(t *testing.T) {

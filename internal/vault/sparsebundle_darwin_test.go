@@ -43,7 +43,7 @@ func setInfo(t *testing.T, dir, images string) {
 }
 
 func imageXML(path, mount string) string {
-	s := `<dict><key>image-path</key><string>` + path + `</string><key>system-entities</key><array>` +
+	s := `<dict><key>image-encrypted</key><true/><key>image-path</key><string>` + path + `</string><key>system-entities</key><array>` +
 		`<dict><key>dev-entry</key><string>/dev/disk9</string></dict>`
 	if mount != "" {
 		s += `<dict><key>dev-entry</key><string>/dev/disk10s1</string><key>mount-point</key><string>` + mount + `</string></dict>`

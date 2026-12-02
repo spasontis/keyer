@@ -173,6 +173,21 @@ same socket.
   `statfs`, Windows `GetVolumeInformation`) and that its root contains
   `.keyer-id` with the vault ID from the header. Otherwise the client is not
   started.
+- The label is public (`hex(vault_id)`, also in `keyer.json`), so it does not
+  prove that the mounted volume is the vault. The backend state does: on
+  Linux the mount source is this `cipher/` and the type is gocryptfs; on
+  macOS the image mounted at the mount point (`hdiutil info`) has this
+  bundle's path and `image-encrypted` true, checked by `State` and again
+  right after attach. Without it a same-user process could mount its own
+  image there, or swap `cipher.sparsebundle` for an unencrypted one:
+  `hdiutil attach -stdinpass` mounts an unencrypted image whatever the
+  password (verified on macOS 26). Clients, `gpg open` and the settings
+  would then use a volume the attacker reads.
+- Not covered: an image encrypted with the attacker's own password put in
+  place of the bundle. Telling it apart needs `M`, and an already open
+  place is used without a touch. Such a process can read an open vault
+  directly anyway (§12.3). Windows: `PointState` accepts any volume root at
+  the mount point; binding it to this `cipher\` is open (§11).
 - Spotlight is disabled for the mount point on macOS
   (`.metadata_never_index`, `-nobrowse` on attach).
 
@@ -760,6 +775,10 @@ SSH agent or the screen session. Test constructors refuse paths outside
 9. The derived OpenPGP fingerprints match on Linux and macOS for the same key
    and phrase (§1.9, §2.6), and `git-remote-gcrypt` pushes and clones with
    `GNUPGHOME` from `keyer gpg open`.
+10. Windows: `PointState` counts any volume root at the mount point as open;
+    the volume must be bound to this `cipher\` (the supervised cppcryptfs
+    instance lists its mounts) the way Linux checks the mount source and
+    macOS the image path and encryption (§3.4).
 
 ## 12. Security
 
@@ -792,6 +811,9 @@ RAM extraction.
   services take (§6.2); systemd does not kill the watcher in the middle of a
   close (§5.3).
 - The watcher registers only a vault it can see itself (§5.3).
+- A foreign or unencrypted volume at the mount point is FAILED, not open:
+  Linux checks the mount source, macOS the image path and `image-encrypted`
+  (§3.4).
 - In-process secrets: locked, zeroed, never passed through standard library
   buffers that are not zeroed (§8).
 - Empty mount point at mode 0500, also after an interrupted open (§6.2).

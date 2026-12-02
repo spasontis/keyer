@@ -169,9 +169,10 @@ func plistValue(d *xml.Decoder, se xml.StartElement, depth int) (any, error) {
 
 // Image is an attached disk image from hdiutil info -plist.
 type Image struct {
-	Path   string   // image-path
-	Disk   string   // whole-disk device of the image (/dev/diskN), for detach
-	Mounts []string // partition mount-point values
+	Path      string   // image-path
+	Disk      string   // whole-disk device of the image (/dev/diskN), for detach
+	Mounts    []string // partition mount-point values
+	Encrypted bool     // image-encrypted; a missing key counts as false
 }
 
 var wholeDisk = regexp.MustCompile(`^/dev/disk[0-9]+$`)
@@ -199,6 +200,7 @@ func ParseInfo(v any) ([]Image, error) {
 		}
 		img := Image{}
 		img.Path, _ = d["image-path"].(string)
+		img.Encrypted, _ = d["image-encrypted"].(bool)
 		ents, _ := d["system-entities"].([]any)
 		for _, e := range ents {
 			em, ok := e.(map[string]any)
@@ -239,6 +241,21 @@ func MatchImages(imgs []Image, bundle, mount string, canon func(string) string) 
 		}
 	}
 	return out
+}
+
+// CheckOwn checks that an image mounted at the mount point is the vault image:
+// its path is bundle and it is encrypted. The .keyer-id label alone does not
+// prove this: it is hex(vault_id), public in keyer.json, so any image mounted
+// at the mount point could carry it, and the clients of the place would write
+// to that image in plaintext.
+func (img Image) CheckOwn(bundle string, canon func(string) string) error {
+	if canon(img.Path) != canon(bundle) {
+		return fmt.Errorf("foreign disk image %s mounted at the mount point instead of %s", img.Path, bundle)
+	}
+	if !img.Encrypted {
+		return fmt.Errorf("disk image %s is not encrypted", img.Path)
+	}
+	return nil
 }
 
 // MountedAt reports whether a partition of the image is mounted at mount.

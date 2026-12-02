@@ -172,10 +172,12 @@ func (s *Sparsebundle) info(ctx context.Context) ([]Image, error) {
 	return MatchImages(imgs, s.bundle, s.mount, canonPath), nil
 }
 
-// State is Open when the image is attached and mounted at the mount point and
-// statfs confirms an apfs or hfs volume of this user. Closed: the image is not
-// attached and the mount point is not mounted. Otherwise Fail: the image is
-// attached outside the mount point (for example, opened in Finder) or a foreign mount is there.
+// State is Open when the vault image (this bundle path, encrypted) is attached
+// and mounted at the mount point and statfs confirms an apfs or hfs volume of
+// this user. Closed: the image is not attached and the mount point is not
+// mounted. Otherwise Fail: the image is attached outside the mount point (for
+// example, opened in Finder), a foreign mount is there, or the image mounted
+// there is another or an unencrypted one.
 func (s *Sparsebundle) State(ctx context.Context) (State, error) {
 	imgs, err := s.info(ctx)
 	if err != nil {
@@ -196,6 +198,9 @@ func (s *Sparsebundle) State(ctx context.Context) (State, error) {
 	}
 	for _, img := range imgs {
 		if img.MountedAt(s.mount, canonPath) && mi.Mounted {
+			if err := img.CheckOwn(s.bundle, canonPath); err != nil {
+				return StateFail, err
+			}
 			if err := checkMounted(s.mount); err != nil {
 				return StateFail, err
 			}
@@ -252,6 +257,13 @@ func (s *Sparsebundle) Open(ctx context.Context, password []byte) error {
 	if err := checkMounted(s.mount); err != nil {
 		s.cleanup()
 		return err
+	}
+	// hdiutil attaches an unencrypted image even with -stdinpass: the image
+	// at the mount point must be this encrypted bundle before anything is
+	// written to it.
+	if st, err := s.State(ctx); st != StateOpen {
+		s.cleanup()
+		return fmt.Errorf("after attach: %v", err)
 	}
 	if err := markNeverIndex(s.mount); err != nil {
 		s.cleanup()
