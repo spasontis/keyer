@@ -309,17 +309,14 @@ func (a *App) GPGClose(ctx context.Context, name string) error {
 
 // runGPG runs gpg. stdin goes through bytes.Reader, whose WriteTo writes
 // to the pipe without an intermediate copy. The environment is inherited
-// without GNUPGHOME: --homedir names the home.
+// without GNUPGHOME (--homedir names the home) and without the dynamic
+// loader variables (gpgChildEnv).
 func (a *App) runGPG(ctx context.Context, argv []string, stdin []byte) ([]byte, error) {
 	if a.RunGPG != nil {
 		return a.RunGPG(ctx, argv, stdin)
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GNUPGHOME=") {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
+	cmd.Env = gpgChildEnv(os.Environ())
 	cmd.Stdin = bytes.NewReader(stdin)
 	var out bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &out, n: 1 << 20}
@@ -382,4 +379,19 @@ func readLimited(path string, max int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s: more than %d bytes", path, max)
 	}
 	return data, nil
+}
+
+// gpgChildEnv drops GNUPGHOME and the dynamic loader variables from env. gpg
+// reads the derived secret key from stdin and starts gpg-agent, which keeps
+// it; neither is built with the hardened runtime, so DYLD_INSERT_LIBRARIES
+// or LD_PRELOAD from the caller would load foreign code into both.
+func gpgChildEnv(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GNUPGHOME=") || strings.HasPrefix(kv, "DYLD_") || strings.HasPrefix(kv, "LD_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }

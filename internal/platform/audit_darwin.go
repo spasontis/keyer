@@ -9,11 +9,13 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/spasontis/keyer/internal/closer"
+	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/secret"
 )
 
-// Audit checks memory locking, swap encryption (sysctl vm.swapusage) and
-// the password after display sleep (sysadminctl -screenLock status).
+// Audit checks memory locking, swap encryption (sysctl vm.swapusage), the
+// password after display sleep (sysadminctl -screenLock status) and that the
+// libfido2 tools and GnuPG are owned by root (toolcheck).
 func (Darwin) Audit(ctx context.Context) []Finding {
 	var out []Finding
 	lim := memlockLimit()
@@ -33,6 +35,16 @@ func (Darwin) Audit(ctx context.Context) []Finding {
 		out = append(out, Finding{What: "password after display sleep", Err: fmt.Errorf("%w; set \"Require password: immediately\"", err)})
 	} else {
 		out = append(out, Finding{What: "password after display sleep", OK: "required immediately"})
+	}
+	if dir, err := fido.FindToolDir(fido.DarwinToolDirs); err != nil {
+		out = append(out, Finding{What: "libfido2 tools", Err: err})
+	} else {
+		out = append(out, Finding{What: "libfido2 tools", OK: dir + ", owned by root with their libraries"})
+	}
+	if dir, err := ToolDir(DarwinGPGDirs, gpgNames...); err != nil {
+		out = append(out, Finding{What: "GnuPG", Warn: fmt.Sprintf("keyer gpg open unavailable: %v", err)})
+	} else {
+		out = append(out, Finding{What: "GnuPG", OK: dir + ", owned by root with its libraries"})
 	}
 	out = append(out, Finding{What: "key removal", Warn: "no IOKit events: removal is detected by a 1 s poll counting listed devices; replacing a key with another listed device faster than the poll is not detected"})
 	return out

@@ -33,16 +33,31 @@ func TestFindToolDir(t *testing.T) {
 	makeTools(t, partial, 0o755, "fido2-assert", "fido2-token")
 	makeTools(t, open, 0o777, toolNames...)
 	makeTools(t, good, 0o755, toolNames...)
-
-	dir, err := FindToolDir([]string{filepath.Join(root, "missing"), partial, open, good})
+	// Stand-in for toolcheck.Trusted, which needs root-owned files: the
+	// tool exists and is not writable by group or others.
+	trusted := func(p string) error {
+		fi, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return errors.New("writable")
+		}
+		return nil
+	}
+	dir, err := findToolDir([]string{filepath.Join(root, "missing"), partial, open, good}, trusted)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dir != good {
 		t.Fatalf("selected %s", dir)
 	}
-	if _, err := FindToolDir([]string{partial, open, "relative/bin"}); !errors.Is(err, ErrNotImplemented) {
+	if _, err := findToolDir([]string{partial, open, "relative/bin"}, trusted); !errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("incomplete set: %v", err)
+	}
+	// The real check refuses tools owned by the user.
+	if _, err := FindToolDir([]string{good}); !errors.Is(err, ErrNotImplemented) {
+		t.Fatalf("user-owned tools: %v", err)
 	}
 }
 

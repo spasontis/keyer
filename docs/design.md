@@ -35,7 +35,7 @@ process can replace the watcher or read memory.
 |---|---|---|---|---|
 | go-libfido2 (cgo) | yes | yes | yes | Linux only, after installing `libfido2-dev`; no cross-compilation |
 | Pure Go CTAPHID | hidraw, no cgo | IOHIDManager — cgo or loading the framework without cgo | direct HID access to FIDO is blocked without administrator rights | Linux; requires an own PIN/UV protocol implementation (ECDH P-256, salt encryption) |
-| libfido2 tools | `fido2-assert` from the distribution package | `brew install libfido2` | Yubico build, via `windows://hello` | yes: key operation is already verified with these tools |
+| libfido2 tools | `fido2-assert` from the distribution package | `sudo port install libfido2` (MacPorts, owned by root, §2.5) | Yubico build, via `windows://hello` | yes: key operation is already verified with these tools |
 | `webauthn.dll` through `syscall` | — | — | yes, `golang.org/x/sys/windows` | compiles with `GOOS=windows`; tested on Windows |
 
 ### 2.2. Choice: hybrid
@@ -111,6 +111,27 @@ process can replace the watcher or read memory.
 - Compatibility: the output for one key and one salt is identical on Linux,
   macOS and Windows (compared by the first 12 characters of the SHA-256 of the
   output; the output itself is not printed).
+
+### 2.5. Programs that see secrets
+
+- The libfido2 tools see the hmac-secret output; `gpg` reads the derived
+  OpenPGP secret key from stdin and `gpg-agent` keeps it. A process of the
+  same user that can overwrite one of them, a library it loads or a
+  directory on the way captures every later secret, whatever the
+  cryptography. So on macOS each of them passes `internal/toolcheck`:
+  after resolving links the program, every library it loads (all library
+  load commands, recursively; `/usr/lib` and `/System` are the sealed
+  system volume) and every directory up to `/` are owned by root and not
+  writable by group or others; a library through `@rpath`,
+  `@loader_path` or `@executable_path` is refused. Linux already takes
+  them from root-owned system directories.
+- Homebrew installs into a prefix owned by the user and is refused; MacPorts
+  (`sudo port install libfido2 gnupg2`) or GPG Suite install as root.
+  `keyer check` names the directory or the reason.
+- `gpg` gets the caller environment without `DYLD_*` and `LD_*`: neither
+  `gpg` nor `gpg-agent` has the hardened runtime. The libfido2 tools get
+  `LC_ALL=C` only; `hdiutil` and the other `/usr/bin` programs are platform
+  binaries that ignore those variables.
 
 ## 3. Session vault
 
@@ -578,8 +599,9 @@ of any place in the plan the screen is locked once before the first group.
   SIGHUP, like SIGINT and SIGTERM, cancels the command with cleanup.
 - Paths of `ssh`, `ssh-add`, `loginctl`, `fusermount3`, `hdiutil`, `gpg`,
   `gpgconf` are absolute, from platform defaults (macOS: `gpg` and
-  `gpgconf` from the first of Homebrew, MacPorts, GPG Suite that holds
-  both); tests substitute their own.
+  `gpgconf` from the first of MacPorts, GPG Suite, Homebrew where `gpg`,
+  `gpgconf` and `gpg-agent` are owned by root, §2.5); tests substitute
+  their own.
 - Step 4a runs before the first unmount attempt, within the vault's own
   10 s, so `closer.MaxDuration` is unchanged. The agent is stopped first,
   then the home is removed: the derived secret key leaves the agent memory
@@ -713,6 +735,7 @@ the core interfaces and are selected by file name suffix.
 | `internal/closer` | `close.go` (order, timeouts), `ssh.go`, `gpg.go`, interfaces `Procs`, `Locker` | `procs_linux.go`, `lock_linux.go` | `procs_darwin.go`, `lock_darwin.go` | `procs_windows.go`, `lock_windows.go`, `rm_windows.go` |
 | `internal/journal` | `journal.go` | — | — | — |
 | `internal/openpgpkey` | `openpgpkey.go` (derivation, recipients file) | — | — | — |
+| `internal/toolcheck` | `toolcheck.go` (package doc) | — | `toolcheck_darwin.go` (root ownership of a program, its libraries and directories) | — |
 | `internal/config` | `settings.go`, `paths.go` (interface) | `paths_linux.go` | `paths_darwin.go` | `paths_windows.go` |
 | `internal/asks` | `asks.go` (touch requests of the panel) | — | — | — |
 | `internal/procargs` | `procargs.go` (parsers) | `procargs_linux.go` | `procargs_darwin.go` | `procargs_other.go` |

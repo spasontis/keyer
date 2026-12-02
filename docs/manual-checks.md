@@ -266,7 +266,8 @@ the SSH agent is not cleared.
 
 ### 2.1. Setup
 
-1. `brew install libfido2`, then `fido2-token -L`.
+1. `sudo port install libfido2`, then `/opt/local/bin/fido2-token -L`;
+   `keyer check` prints `libfido2 tools: /opt/local/bin, owned by root`.
    Expected: the key is listed as `ioreg://…`, vendor 0x1050.
 2. Tests on the Mac: `go test -race ./...`.
    Expected: PASS for all packages, including `*_darwin_test.go`
@@ -375,7 +376,7 @@ the SSH agent is not cleared.
    up); a mistyped character is refused with "nothing is issued"; the
    correct paper prints the fingerprint, and `keyer gpg public --phrase`
    with the same paper prints the same one.
-1. `brew install gnupg`; steps 2–6 of §1.9 with
+1. `sudo port install gnupg2`; steps 2–6 of §1.9 with
    `~/Library/Application Support/keyer/test/mnt/.keyer/gpg-recipients.asc`.
    Expected: the three fingerprints match those recorded on Linux; the
    GnuPG home is `…/keyer/test/mnt/.keyer/gpg`, and with a longer place name

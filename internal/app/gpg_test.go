@@ -283,3 +283,10 @@ func TestGPGOpenRealGnuPG(t *testing.T) {
 		t.Fatalf("GnuPG home left: %v", err)
 	}
 }
+
+func TestGPGChildEnv(t *testing.T) {
+	got := gpgChildEnv([]string{"PATH=/usr/bin", "GNUPGHOME=/x", "DYLD_INSERT_LIBRARIES=/tmp/x.dylib", "DYLD_LIBRARY_PATH=/tmp", "LD_PRELOAD=/tmp/x.so", "LANG=C"})
+	if strings.Join(got, " ") != "PATH=/usr/bin LANG=C" {
+		t.Fatalf("%v", got)
+	}
+}

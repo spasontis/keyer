@@ -3,14 +3,17 @@
 package platform
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/spasontis/keyer/internal/closer"
 	"github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/ipc"
 	"github.com/spasontis/keyer/internal/secret"
+	"github.com/spasontis/keyer/internal/toolcheck"
 	"github.com/spasontis/keyer/internal/vault"
 	"github.com/spasontis/keyer/internal/watch"
 )
@@ -83,15 +86,51 @@ func (Darwin) Locker() (closer.Locker, error) { return closer.PMSetLocker{}, nil
 func (Darwin) Runner() closer.Runner { return closer.ExecRunner{} }
 
 // DarwinGPGDirs lists the GnuPG directories on macOS in search order:
-// Homebrew on Apple Silicon, Homebrew on Intel, MacPorts, GPG Suite.
-var DarwinGPGDirs = []string{"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/local/MacGPG2/bin"}
+// MacPorts, GPG Suite, then Homebrew on Apple Silicon and on Intel (refused
+// while owned by the user).
+var DarwinGPGDirs = []string{"/opt/local/bin", "/usr/local/MacGPG2/bin", "/opt/homebrew/bin", "/usr/local/bin"}
+
+// gpgNames are the GnuPG programs that must be owned by root: gpg reads the
+// derived secret key from stdin, gpg-agent (started by gpg from its own
+// prefix) holds it, gpgconf stops the agent.
+var gpgNames = []string{"gpg", "gpgconf", "gpg-agent"}
+
+// ToolDir returns the first of dirs that holds all the named programs, each
+// passing toolcheck.Trusted (owned by root with its libraries and the
+// directories above them).
+func ToolDir(dirs []string, names ...string) (string, error) {
+	return toolDir(dirs, names, toolcheck.Trusted)
+}
+
+func toolDir(dirs, names []string, trusted func(string) error) (string, error) {
+	var errs []error
+	for _, dir := range dirs {
+		if !filepath.IsAbs(dir) {
+			errs = append(errs, fmt.Errorf("%s: path is not absolute", dir))
+			continue
+		}
+		var err error
+		for _, n := range names {
+			if err = trusted(filepath.Join(dir, n)); err != nil {
+				break
+			}
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return dir, nil
+	}
+	return "", fmt.Errorf("%s owned by root not found: %w", strings.Join(names, ", "), errors.Join(errs...))
+}
 
 // Tools returns the system ssh and ssh-add, and gpg and gpgconf from the
-// first directory that holds both: macOS ships no GnuPG. Without one the
-// GnuPG paths stay empty and keyer gpg open refuses.
+// first directory where gpg, gpgconf and gpg-agent pass ToolDir: macOS ships
+// no GnuPG. Without one the GnuPG paths stay empty and keyer gpg open
+// refuses.
 func (Darwin) Tools() closer.Tools {
 	t := closer.Tools{SSH: "/usr/bin/ssh", SSHAdd: "/usr/bin/ssh-add"}
-	if dir, err := ToolDir(DarwinGPGDirs, "gpg", "gpgconf"); err == nil {
+	if dir, err := ToolDir(DarwinGPGDirs, gpgNames...); err == nil {
 		t.GPG, t.GPGConf = filepath.Join(dir, "gpg"), filepath.Join(dir, "gpgconf")
 	}
 	return t
