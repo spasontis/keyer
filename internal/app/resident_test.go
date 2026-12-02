@@ -168,7 +168,7 @@ func TestLegacyKeyStillWorks(t *testing.T) {
 		{Label: "old", RPID: keyslot.RPID, CredID: cred.ID},
 	}}))
 	e.must(e.a.Init(ctx, "sessions", ""))
-	phrase := phraseRe.FindString(e.out.String())
+	phrase := testPhrase
 	if s, ok := e.header("sessions").Slot("old"); !ok || s.Kind != keyslot.KindFIDO2 {
 		t.Fatalf("slots %+v", e.header("sessions").Slots)
 	}

@@ -326,9 +326,35 @@ func newEnv(t *testing.T) *env {
 		authIDs: &idsLog{},
 	}
 	out := &bytes.Buffer{}
-	a := &App{P: p, In: strings.NewReader(""), Out: out, Err: &bytes.Buffer{},
+	a := &App{P: p, In: &phraseLines{}, Out: out, Err: &bytes.Buffer{},
 		Terminal: func(any) bool { return true }, TouchTimeout: time.Second, VaultTimeout: time.Second}
 	return &env{t: t, a: a, p: p, out: out}
+}
+
+// testPhrase is the recovery phrase every test vault is created with.
+var testPhrase = func() string {
+	text, e, err := keyslot.NewPhrase()
+	if err != nil {
+		panic(err)
+	}
+	defer text.Destroy()
+	defer e.Destroy()
+	return string(text.Bytes())
+}()
+
+// phraseLines answers every read with testPhrase lines: init reads the
+// phrase from stdin.
+type phraseLines struct{ off int }
+
+func (r *phraseLines) Read(p []byte) (int, error) {
+	line := testPhrase + "\n"
+	n := 0
+	for n < len(p) {
+		c := copy(p[n:], line[r.off:])
+		n += c
+		r.off = (r.off + c) % len(line)
+	}
+	return n, nil
 }
 
 func ctxT(t *testing.T) context.Context {
@@ -404,10 +430,10 @@ func (e *env) setup() string {
 	e.must(e.a.KeyAdd(ctx, "key-2", false))
 	e.p.auth.insert("dev1")
 	e.must(e.a.Init(ctx, "sessions", "key-1"))
-	phrase := phraseRe.FindString(e.out.String())
-	if phrase == "" {
-		e.t.Fatalf("phrase not printed:\n%s", e.out)
+	if phraseRe.MatchString(e.out.String()) {
+		e.t.Fatalf("init printed a phrase:\n%s", e.out)
 	}
+	phrase := testPhrase
 	if e.state("sessions") != vault.StateClosed {
 		e.t.Fatal("vault open after init")
 	}
@@ -644,11 +670,27 @@ func TestOpenWrongMountID(t *testing.T) {
 	}
 }
 
-func TestInitRefusesNonTerminal(t *testing.T) {
+func TestInitRefusesBadPhrase(t *testing.T) {
 	e := newEnv(t)
-	e.a.Terminal = func(any) bool { return false }
-	if err := e.a.Init(ctxT(t), "sessions", ""); err == nil {
-		t.Fatal("phrase would go to a non-terminal")
+	ctx := ctxT(t)
+	e.p.auth.insert("dev1")
+	e.must(e.a.KeyAdd(ctx, "key-1", false))
+	calls := e.p.auth.calls
+	bad := []byte(testPhrase)
+	bad[0] ^= 1
+	if bad[0] == '-' {
+		bad[0] = 'A'
+	}
+	e.a.In = strings.NewReader(string(bad) + "\n")
+	if err := e.a.Init(ctx, "sessions", "key-1"); err == nil {
+		t.Fatal("a vault created with a mistyped phrase")
+	}
+	if e.p.auth.calls != calls {
+		t.Fatal("the key was touched before the phrase was checked")
+	}
+	root, _ := e.p.layout.PlaceRoot("sessions")
+	if _, err := os.Lstat(vault.Spec{Root: root}.HeaderPath()); err == nil {
+		t.Fatal("header written after a refused init")
 	}
 }
 

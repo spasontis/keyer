@@ -22,7 +22,10 @@ const PhraseLabel = "recovery"
 
 // Init implements keyer init <place> [<key label>]: master key, slot of the
 // inserted key, recovery phrase slot, container, vault label .keyer-id. The
-// phrase is printed once and only to a terminal.
+// phrase is read, not generated: one phrase, issued by keyer phrase new,
+// opens every vault and derives the phrase OpenPGP key, so one paper
+// covers all of them. The phrase slot KEK is bound to the vault ID and the
+// slot ID, so the same phrase gives a different KEK in each vault.
 func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 	return a.InitWith(ctx, name, keyLabel, false)
 }
@@ -32,9 +35,6 @@ func (a *App) Init(ctx context.Context, name, keyLabel string) error {
 func (a *App) InitWith(ctx context.Context, name, keyLabel string, pin bool) error {
 	if err := config.ValidPlace(name); err != nil {
 		return err
-	}
-	if !a.isTerminal(a.Out) {
-		return errors.New("the phrase is printed only to a terminal: stdout is not a terminal")
 	}
 	if err := a.P.Harden(); err != nil {
 		return fmt.Errorf("process hardening: %w", err)
@@ -64,6 +64,12 @@ func (a *App) InitWith(ctx context.Context, name, keyLabel string, pin bool) err
 	if _, err := os.Lstat(p.spec.HeaderPath()); err == nil {
 		return fmt.Errorf("place %q already exists", name)
 	}
+	// The phrase is read before the touch: a mistyped phrase costs nothing.
+	entropy, err := a.readPhrase()
+	if err != nil {
+		return err
+	}
+	defer entropy.Destroy()
 	j, closeJ, err := a.journal(l)
 	if err != nil {
 		return err
@@ -83,14 +89,7 @@ func (a *App) InitWith(ctx context.Context, name, keyLabel string, pin bool) err
 	if err != nil {
 		return pinHint(err, pin, "keyer init "+name)
 	}
-	text, entropy, err := keyslot.NewPhrase()
-	if err != nil {
-		return err
-	}
-	defer text.Destroy()
-	_, err = h.AddPhrase(m, PhraseLabel, entropy)
-	entropy.Destroy()
-	if err != nil {
+	if _, err := h.AddPhrase(m, PhraseLabel, entropy); err != nil {
 		return err
 	}
 	if err := h.Seal(m); err != nil {
@@ -127,9 +126,8 @@ func (a *App) InitWith(ctx context.Context, name, keyLabel string, pin bool) err
 	}
 	_ = j.Write(journal.Entry{Event: journal.Init, Place: name, Slot: slot.Label, Cred: slotTag(slot), Result: journal.ResultOK})
 
-	fmt.Fprintf(a.Out, "Recovery phrase for vault %s. Write it on paper and keep it off this machine; it is not shown again:\n\n    ", name)
-	_, _ = a.Out.Write(text.Bytes())
-	fmt.Fprintf(a.Out, "\n\nKeep a copy of %s off this machine: the vault cannot be opened without the header.\n", p.spec.HeaderPath())
+	fmt.Fprintf(a.Out, "ok: vault %s created, it opens with the key and with the recovery phrase\n", name)
+	fmt.Fprintf(a.Out, "Keep a copy of %s off this machine: the vault cannot be opened without the header.\n", p.spec.HeaderPath())
 	return nil
 }
 

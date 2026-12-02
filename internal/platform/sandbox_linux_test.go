@@ -344,11 +344,9 @@ func TestLinuxSandboxClose(t *testing.T) {
 	}
 
 	must(a.KeyAdd(ctx, "key-1", false))
+	phrase := newPhrase(t)
+	a.In = strings.NewReader(phrase + "\n")
 	must(a.Init(ctx, "sessions", "key-1"))
-	phrase := phraseRe.FindString(out.String())
-	if phrase == "" {
-		t.Fatalf("phrase not printed: %s", out.String())
-	}
 	v, err := p.Vault(vault.Spec{Place: "sessions", Root: filepath.Join(l.Data, "sessions"), Backend: vault.BackendGocryptfs})
 	must(err)
 	state := func() vault.State { st, _ := v.State(context.Background()); return st }

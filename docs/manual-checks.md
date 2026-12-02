@@ -108,8 +108,9 @@ deviation is recorded together with the command output. Key labels below are
 
 ### 1.4. Vault and key removal
 
-1. `keyer init test key-1`.
-   Expected: the recovery phrase is printed (write it on paper); directories
+1. `keyer init test key-1`, the phrase from `keyer phrase new` typed in.
+   Expected: the phrase is asked before the touch, nothing is printed but
+   `ok` and the header path; directories
    `~/.local/share/keyer/test/cipher` and `mnt` (mode 0500).
 2. Both keys inserted: `keyer slot add test key-2` (touch `key-1` to unwrap,
    then remove `key-1` and touch `key-2`).
@@ -362,6 +363,12 @@ the SSH agent is not cleared.
 
 ### 2.6. OpenPGP key
 
+0. `keyer phrase new` in Terminal.app or iTerm2: write the phrase down,
+   press Enter, type it back from the paper.
+   Expected: the screen and the scrollback hold no phrase after Enter (scroll
+   up); a mistyped character is refused with "nothing is issued"; the
+   correct paper prints the fingerprint, and `keyer gpg public --phrase`
+   with the same paper prints the same one.
 1. `brew install gnupg`; steps 2–6 of §1.9 with
    `~/Library/Application Support/keyer/test/mnt/.keyer/gpg-recipients.asc`.
    Expected: the three fingerprints match those recorded on Linux; the

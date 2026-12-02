@@ -305,12 +305,7 @@ func (a *App) unwrapPhrase(j journal.Writer, name string, h *keyslot.Header) (*s
 	if err := j.Write(journal.Entry{Event: journal.OpenRequest, Place: name, Slot: s.Label}); err != nil {
 		return nil, s, fmt.Errorf("journal: %w", err)
 	}
-	in, err := a.readSecret("Phrase: ", 128)
-	if err != nil {
-		return nil, s, err
-	}
-	e, err := keyslot.ParsePhrase(in.Bytes())
-	in.Destroy()
+	e, err := a.readPhrase()
 	if err != nil {
 		return nil, s, err
 	}

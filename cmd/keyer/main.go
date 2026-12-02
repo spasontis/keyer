@@ -23,7 +23,10 @@ const usage = `keyer — key-bound session vaults
   keyer check [--no-touch] [--key <label>]   read-only checks, nothing written to the key
   keyer key add <label> [--pin]              resident FIDO2 credential on the inserted key;
                                              refused if the key already holds one
-  keyer init <place> [<key label>] [--pin]   create a vault: key slot and recovery phrase
+  keyer phrase new                           issue the recovery phrase: shown once, typed back
+                                             from the paper; nothing is stored
+  keyer init <place> [<key label>] [--pin]   create a vault: key slot and the recovery phrase
+                                             slot; the phrase from keyer phrase new is typed in
   keyer enroll <place> <key label> [--phrase]
                                              create a vault or add a slot for a second key
   keyer slot add <place> <label> [--phrase]  add a key slot
@@ -145,6 +148,11 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 		return a.KeyAdd(ctx, pos[0], b["--pin"])
 	case "gpg":
 		return dispatchGPG(ctx, a, rest)
+	case "phrase":
+		if len(rest) != 1 || rest[0] != "new" {
+			return errUsage
+		}
+		return a.PhraseNew()
 	case "init":
 		pos, b, _, err := flags(rest, []string{"--pin"}, nil)
 		if err != nil || len(pos) < 1 || len(pos) > 2 {

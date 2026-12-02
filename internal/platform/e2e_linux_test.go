@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +24,7 @@ import (
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/ipc"
 	"github.com/spasontis/keyer/internal/journal"
+	"github.com/spasontis/keyer/internal/keyslot"
 	"github.com/spasontis/keyer/internal/platform"
 	"github.com/spasontis/keyer/internal/secret"
 	"github.com/spasontis/keyer/internal/vault"
@@ -191,7 +191,17 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("did not happen: %s", what)
 }
 
-var phraseRe = regexp.MustCompile(`[0-9A-Z]{4}(-[0-9A-Z]{4}){6}`)
+// newPhrase issues a recovery phrase for a test vault: init reads it.
+func newPhrase(t *testing.T) string {
+	t.Helper()
+	text, e, err := keyslot.NewPhrase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer text.Destroy()
+	defer e.Destroy()
+	return string(text.Bytes())
+}
 
 func TestLinuxFullPath(t *testing.T) {
 	d, err := filepath.EvalSymlinks(t.TempDir())
@@ -230,11 +240,9 @@ func TestLinuxFullPath(t *testing.T) {
 	}
 
 	must(a.KeyAdd(ctx, "key-1", false))
+	phrase := newPhrase(t)
+	a.In = strings.NewReader(phrase + "\n")
 	must(a.Init(ctx, "sessions", "key-1"))
-	phrase := phraseRe.FindString(out.String())
-	if phrase == "" {
-		t.Fatalf("phrase not printed: %s", out.String())
-	}
 	l, err := p.Layout()
 	must(err)
 	v, err := p.Vault(vault.Spec{Place: "sessions", Root: filepath.Join(l.Data, "sessions"), Backend: vault.BackendGocryptfs})

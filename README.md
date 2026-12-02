@@ -36,8 +36,13 @@ the built-in default list covers Yubico FIDO devices only.
   the key checks one finger per request. One credential per key, made once; another
   machine finds it on the key, `keys.json` only maps it to a label. Linux
   and macOS only.
+- `keyer phrase new` — issue the recovery phrase: shown once, the screen is
+  cleared, the phrase is typed back from the paper and its OpenPGP
+  fingerprint shown. Nothing is stored; one phrase serves every vault and
+  `keyer gpg --phrase`.
 - `keyer init <place> [<label>] [--pin]` — create a vault: master key, a slot for the
-  inserted key (touch), recovery phrase, container.
+  inserted key (touch), a slot for the recovery phrase (typed in before the
+  touch), container.
 - `keyer slot add|remove <place> <label>` — add or remove a key slot. For a
   second key: touch the enrolled key (or give `--phrase`), then leave only
   the new key inserted.

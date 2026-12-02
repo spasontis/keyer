@@ -16,7 +16,6 @@ import (
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/ipc"
 	"github.com/spasontis/keyer/internal/journal"
-	"github.com/spasontis/keyer/internal/keyslot"
 	"github.com/spasontis/keyer/internal/openpgpkey"
 	"github.com/spasontis/keyer/internal/secret"
 	"github.com/spasontis/keyer/internal/vault"
@@ -66,12 +65,7 @@ func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GP
 		if err := j.Write(journal.Entry{Event: journal.GPGRequest, Place: name, Slot: PhraseLabel}); err != nil {
 			return nil, "", fmt.Errorf("journal: %w", err)
 		}
-		in, err := a.readSecret("Phrase: ", 128)
-		if err != nil {
-			return nil, "", err
-		}
-		e, err := keyslot.ParsePhrase(in.Bytes())
-		in.Destroy()
+		e, err := a.readPhrase()
 		if err != nil {
 			return nil, "", err
 		}
