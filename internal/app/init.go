@@ -246,9 +246,13 @@ func (a *App) KeyAdd(ctx context.Context, label string, pin bool) error {
 		return fmt.Errorf("journal: %w", err)
 	}
 	a.say("Touch key: creating credential \"%s\"", label)
-	tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
-	defer cancel()
-	if _, err := auth.MakeCredential(tctx, fido.CredentialRequest{RPID: keyslot.RPID, UserName: "keyer", UserID: uid, Resident: true}); err != nil {
+	// A repeat after a miss or a timeout reuses uid: a credential the key
+	// did create replaces itself, no second one appears.
+	err = a.retryTouch(ctx, pin, func(tctx context.Context) error {
+		_, err := auth.MakeCredential(tctx, fido.CredentialRequest{RPID: keyslot.RPID, UserName: "keyer", UserID: uid, Resident: true})
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	keys.Keys = append(keys.Keys, config.Key{Label: label, RPID: keyslot.RPID, Resident: true, UserID: uid})

@@ -108,10 +108,18 @@ func TestSSHCancelInPause(t *testing.T) {
 	t.Setenv("FAKE_DIR", dir)
 	t.Setenv("PLAN", "miss:255,ok:0")
 	e.a.In, e.a.sshName, e.a.TouchPause = nil, script, time.Hour
+	// Cancel once the pause has begun, not after a fixed sleep: under load
+	// the first ssh run may still be going, and the cancel would kill it.
+	paused := make(chan struct{})
+	e.a.Err = signalWriter{paused}
 	ctx, cancel := context.WithCancel(ctxT(t))
 	done := make(chan error, 1)
 	go func() { done <- e.a.SSH(ctx, nil) }()
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not end in a miss")
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -254,4 +262,16 @@ func TestAskpassUnderSSH(t *testing.T) {
 	if st, _ := readSSHState(path); st.Open {
 		t.Fatalf("state after last miss %+v", st)
 	}
+}
+
+// signalWriter closes ch on the first write: the line said before the pause.
+type signalWriter struct{ ch chan struct{} }
+
+func (w signalWriter) Write(p []byte) (int, error) {
+	select {
+	case <-w.ch:
+	default:
+		close(w.ch)
+	}
+	return len(p), nil
 }

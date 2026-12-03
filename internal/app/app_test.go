@@ -60,6 +60,10 @@ type fakeAuth struct {
 	uvMisses int
 	// timeouts is the number of next requests that end in a touch timeout.
 	timeouts int
+	// makes counts credential creation requests; makeFails are the errors
+	// of the next ones, before the probe misses reach them.
+	makes     int
+	makeFails []error
 }
 
 // miss spends one planned fingerprint miss.
@@ -182,6 +186,12 @@ func (f *fakeAuth) HMACSecret(_ context.Context, req fido.AssertRequest) (*secre
 func (f *fakeAuth) MakeCredential(_ context.Context, req fido.CredentialRequest) (fido.Credential, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.makes++
+	if len(f.makeFails) > 0 {
+		err := f.makeFails[0]
+		f.makeFails = f.makeFails[1:]
+		return fido.Credential{}, err
+	}
 	var dev string
 	for d, in := range f.inserted {
 		if in {

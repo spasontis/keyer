@@ -77,6 +77,30 @@ func TestTouchTimeoutRetry(t *testing.T) {
 	e.p.auth.timeouts, e.p.auth.uvMisses = 0, 0
 }
 
+func TestKeyAddCreateRetry(t *testing.T) {
+	e := newEnv(t)
+	ctx := ctxT(t)
+	e.p.auth.insert("dev1")
+	miss := &fido.Error{Code: "FIDO_ERR_UV_INVALID", Err: fido.ErrUVRequired}
+	timeout := &fido.Error{Code: "FIDO_ERR_ACTION_TIMEOUT", Err: fido.ErrTimeout}
+	// A miss and a timeout: the third creation request goes through.
+	e.p.auth.makeFails = []error{miss, timeout}
+	e.must(e.a.KeyAdd(ctx, "key-1", false))
+	if e.p.auth.makes != 3 || len(e.p.auth.rks["dev1"]) != 1 {
+		t.Fatalf("miss and timeout: %d requests, %d credentials", e.p.auth.makes, len(e.p.auth.rks["dev1"]))
+	}
+	// Three misses on another key: refused, no fourth request, nothing saved.
+	e.p.auth.insert("dev2")
+	e.p.auth.makes = 0
+	e.p.auth.makeFails = []error{miss, miss, miss}
+	if err := e.a.KeyAdd(ctx, "key-2", false); !fido.FingerprintMiss(err) {
+		t.Fatalf("three misses: %v", err)
+	}
+	if e.p.auth.makes != 3 {
+		t.Fatalf("three misses: %d requests, expected 3", e.p.auth.makes)
+	}
+}
+
 func TestRetryTouchStopsOnCancel(t *testing.T) {
 	a := &App{Err: io.Discard, TouchTimeout: time.Second, TouchPause: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
