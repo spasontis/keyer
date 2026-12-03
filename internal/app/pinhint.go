@@ -35,7 +35,7 @@ const touchRepeats = 2
 
 // touchPause is the default pause before a repeat: the panel shows the miss
 // or the timeout before the key waits again.
-const touchPause = 1500 * time.Millisecond
+const touchPause = 300 * time.Millisecond
 
 func (a *App) touchPause() time.Duration {
 	if a.TouchPause > 0 {

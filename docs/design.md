@@ -272,7 +272,7 @@ LED, and `ssh` prints its touch prompt only to a terminal.
 - **Requesters.** `keyer open`, `keyer run` and `keyer gpg open` register
   the request before the key request and report each fingerprint miss and
   the result. The key request is repeated up to twice after a fingerprint
-  miss or a touch timeout, after a 1.5 s pause, on the same card; a PIN
+  miss or a touch timeout, after a 0.3 s pause, on the same card; a PIN
   request is not repeated. A failure to reach the watcher drops the panel,
   not the open.
 - **`keyer askpass`** (or the same binary named `keyer-askpass`) is
@@ -295,7 +295,7 @@ LED, and `ssh` prints its touch prompt only to a terminal.
 - **`keyer ssh`** (or the same binary named `keyer-ssh`, for
   `GIT_SSH_COMMAND`) runs `ssh` from `PATH` with its arguments as is and
   repeats it up to twice after a fingerprint miss or a touch timeout, after
-  a 1.5 s pause: `ssh` does not repeat its key request, and askpass cannot,
+  a 0.3 s pause: `ssh` does not repeat its key request, and askpass cannot,
   since the request belongs to `ssh`. The two talk through a state file in
   a fresh 0700 directory (`KEYER_SSH_STATE`, with the repeats left in
   `KEYER_SSH_REPEATS`): askpass writes the card ID and the result, and with
