@@ -370,7 +370,12 @@ the SSH agent is not cleared.
    Expected: red `Fingerprint not recognized (N left)`; `ssh` fails.
    Then step 2 with the enrolled finger restores the count.
 4. Step 2, no touch.
-   Expected: grey `No touch in time` after the key timeout (about 30 s).
+   Expected: grey `No touch in time` after the key timeout (about 30 s),
+   gone 3 s later. A red final card is gone after 4 s.
+4a. `keyer open test` from a script as in step 5; `kill -9` the `keyer`
+   process while the card is blue.
+   Expected: the card hides about 70 s after it appeared; no grey
+   `Request gone` card 2 minutes after the start.
 5. `keyer open test` from a script (stdin from `/dev/null`).
    Expected: a card `test`, no notification on top of it; green after the
    touch. With the panel stopped: the notification, as in §2.5.

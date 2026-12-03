@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -142,5 +143,37 @@ func TestPanelShowsCheckTouch(t *testing.T) {
 	}
 	if b := next(t, ch); b.ID != o.ID || b.State != ipc.AskOK {
 		t.Fatalf("second card in open: %+v", b)
+	}
+}
+
+// A request queued behind another key request gets a fresh pending state
+// when the key is free: the panel may have hidden its idle card meanwhile.
+func TestQueuedCardPendingAgain(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	e.startWatcher()
+	ch := e.follow()
+	ctx := ctxT(t)
+	first := e.a.lockKey(ctx)
+	if first == nil {
+		t.Fatal("lock not taken")
+	}
+	b := &App{P: e.a.P, Err: &bytes.Buffer{}}
+	b.asking, _ = b.beginAsk(ctx, "queued", "agent")
+	a := next(t, ch)
+	if a.State != ipc.AskPending || a.Subject != "queued" {
+		t.Fatalf("%+v", a)
+	}
+	got := make(chan *keyLock, 1)
+	go func() { got <- b.lockKey(ctx) }()
+	time.Sleep(300 * time.Millisecond)
+	first.release()
+	k := <-got
+	if k == nil {
+		t.Fatal("queued holder got nothing")
+	}
+	k.release()
+	if c := next(t, ch); c.ID != a.ID || c.State != ipc.AskPending {
+		t.Fatalf("no fresh pending after the queue: %+v", c)
 	}
 }

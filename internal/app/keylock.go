@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/spasontis/keyer/internal/ipc"
 )
 
 // The key answers one request at a time: a second request while the first
@@ -53,6 +55,7 @@ func (a *App) lockKey(ctx context.Context) *keyLock {
 			return nil
 		}
 		if ok {
+			a.endQueue(said)
 			return &keyLock{f: f}
 		}
 		if !said {
@@ -61,6 +64,7 @@ func (a *App) lockKey(ctx context.Context) *keyLock {
 		}
 		if time.Now().After(deadline) {
 			f.Close()
+			a.endQueue(said)
 			return nil
 		}
 		select {
@@ -69,6 +73,15 @@ func (a *App) lockKey(ctx context.Context) *keyLock {
 			return nil
 		case <-time.After(keyLockPoll):
 		}
+	}
+}
+
+// endQueue marks the end of a wait in the queue: the card of a request
+// that waited gets a fresh pending state, so the panel shows it again when
+// the key starts waiting for its touch.
+func (a *App) endQueue(waited bool) {
+	if waited {
+		a.asking.update(ipc.AskPending, 0)
 	}
 }
 

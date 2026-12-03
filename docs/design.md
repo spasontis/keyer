@@ -341,7 +341,14 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   card per request in the top right corner of the active screen
   (non-activating `NSPanel`, all spaces, no focus taken): blue while
   waiting, red on a miss or a failure, green for 2.5 s on success; a click
-  hides a card. It reconnects 2 s after the stream ends. Linux and Windows
+  hides a card. A failure hides after 4 s, `No touch in time` after 3 s,
+  the PIN card after 20 s. A waiting card with no change hides after 70 s
+  (longer than the 60 s touch wait), a miss after 15 s: the requester is
+  gone, a killed command among them; the watcher would end it only after
+  2 minutes. A request queued behind another (Key queue above) gets a fresh
+  pending state when the key is free, so its card shows again; any later
+  change does the same. `Request gone` shows only on a visible card. It
+  reconnects 2 s after the stream ends. Linux and Windows
   have no panel yet: the notification fallback stays.
 
 ## 4. Vault key

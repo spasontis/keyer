@@ -40,29 +40,38 @@ enum Look {
     }
 }
 
-/// What a card says for a state and how long it stays; nil stays until the
-/// next change.
-func describe(_ a: Ask, afterMiss: Int?) -> (Look, String, TimeInterval?) {
+/// A waiting card with no change for this long hides: its requester is
+/// gone (a killed command). It is longer than the touch wait of Keyer
+/// (60 s); a request queued behind another gets a fresh pending state when
+/// the key is free, and any later change shows the card again.
+let idlePending: TimeInterval = 70
+
+/// A miss is followed by a repeat within a second (ssh: after its
+/// reconnect) or by the result; without either the requester is gone.
+let idleMiss: TimeInterval = 15
+
+/// What a card says for a state and how long it stays.
+func describe(_ a: Ask, afterMiss: Int?) -> (Look, String, TimeInterval) {
     switch a.state ?? "" {
     case "pending":
-        return (.waiting, "Touch the key", nil)
+        return (.waiting, "Touch the key", idlePending)
     case "miss":
         var t = "Fingerprint not recognized, touch again"
         if let n = a.left, n > 0 { t += " (\(n) left)" }
-        return (.failure, t, nil)
+        return (.failure, t, idleMiss)
     case "ok":
         return (.success, "Accepted", 2.5)
     case "timeout":
-        return (.quiet, "No touch in time", 8)
+        return (.quiet, "No touch in time", 3)
     case "pin":
         return (.failure, "Fingerprint blocked: PIN in a terminal", 20)
     case "expired":
-        return (.quiet, "Request gone", 3)
+        return (.quiet, "Request gone", 2)
     default:
         if let n = afterMiss {
-            return (.failure, n > 0 ? "Fingerprint not recognized (\(n) left)" : "Fingerprint not recognized", 10)
+            return (.failure, n > 0 ? "Fingerprint not recognized (\(n) left)" : "Fingerprint not recognized", 4)
         }
-        return (.failure, "Not accepted", 10)
+        return (.failure, "Not accepted", 4)
     }
 }
 
@@ -136,12 +145,9 @@ final class Card {
         let who = a.source ?? ""
         detail.stringValue = who.isEmpty ? what : "\(what) · \(who)"
         hide?.cancel()
-        hide = nil
-        if let s = stay {
-            let w = DispatchWorkItem { [weak self] in self?.onClick?() }
-            hide = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: w)
-        }
+        let w = DispatchWorkItem { [weak self] in self?.onClick?() }
+        hide = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + stay, execute: w)
     }
 }
 
@@ -153,6 +159,10 @@ final class Stack {
         let c: Card
         if let have = cards[a.id] {
             c = have
+        } else if a.state == "expired" {
+            // The card is already hidden (idle or clicked) or never shown:
+            // "Request gone" for it says nothing.
+            return
         } else {
             // A final state for a request this panel never saw (started
             // after it) still shows: the result is what matters.
