@@ -118,6 +118,7 @@ hardened runtime, so that `DYLD_INSERT_LIBRARIES` cannot load code into it:
     sudo install -o root -g wheel -m 0555 keyer /opt/keyer/bin/
     sudo ln -sf keyer /opt/keyer/bin/keyer-askpass
     sudo ln -sf keyer /opt/keyer/bin/keyer-ssh
+    sudo ln -sf keyer /opt/keyer/bin/ssh
 
 `keyer-askpass` is `SSH_ASKPASS` and `keyer-ssh` is `GIT_SSH_COMMAND` for a
 coding agent: a fingerprint miss or a touch timeout in its `ssh` is
