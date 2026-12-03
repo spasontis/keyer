@@ -70,6 +70,23 @@ func (a *App) beginAsk(ctx context.Context, subject, source string) (t *touchAsk
 	return &touchAsk{cl: cl, id: resp.Ask.ID}, resp.Followers > 0
 }
 
+// attachAsk returns the registered request id for updates from another
+// process (keyer ssh after keyer askpass); nil without the watcher or id.
+func (a *App) attachAsk(id uint64) *touchAsk {
+	if id == 0 {
+		return nil
+	}
+	l, err := a.layout()
+	if err != nil {
+		return nil
+	}
+	cl, err := a.watcher(l)
+	if err != nil {
+		return nil
+	}
+	return &touchAsk{cl: cl, id: id}
+}
+
 // update reports a state; errors are dropped, as in beginAsk.
 func (t *touchAsk) update(state string, left int) {
 	if t == nil {

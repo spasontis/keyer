@@ -58,12 +58,19 @@ type fakeAuth struct {
 	afterDiscover func()
 	// uvMisses is the number of next requests that end in a fingerprint miss.
 	uvMisses int
+	// timeouts is the number of next requests that end in a touch timeout.
+	timeouts int
 }
 
 // miss spends one planned fingerprint miss.
 func (f *fakeAuth) miss() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.timeouts > 0 {
+		f.timeouts--
+		f.calls++
+		return &fido.Error{Code: "FIDO_ERR_ACTION_TIMEOUT", Err: fido.ErrTimeout}
+	}
 	if f.uvMisses == 0 {
 		return nil
 	}
@@ -327,7 +334,7 @@ func newEnv(t *testing.T) *env {
 	}
 	out := &bytes.Buffer{}
 	a := &App{P: p, In: &phraseLines{}, Out: out, Err: &bytes.Buffer{},
-		Terminal: func(any) bool { return true }, TouchTimeout: time.Second, VaultTimeout: time.Second}
+		Terminal: func(any) bool { return true }, TouchTimeout: time.Second, TouchPause: time.Millisecond, VaultTimeout: time.Second}
 	return &env{t: t, a: a, p: p, out: out}
 }
 

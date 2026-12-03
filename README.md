@@ -32,10 +32,11 @@ the built-in default list covers Yubico FIDO devices only.
   the inserted key. Two touches: a probe that refuses a key which already
   holds one, then the creation. `--pin` asks for the PIN instead of the
   fingerprint in the probe; a failed fingerprint check prints that line.
-  Every touch request is repeated up to twice after a fingerprint miss:
-  the key checks one finger per request. One credential per key, made once; another
-  machine finds it on the key, `keys.json` only maps it to a label. Linux
-  and macOS only.
+  Every touch request is repeated up to twice after a fingerprint miss or
+  a touch timeout, after a short pause: the key checks one finger per
+  request, and the owner touches again without a rerun of the command.
+  One credential per key, made once; another machine finds it on the key,
+  `keys.json` only maps it to a label. Linux and macOS only.
 - `keyer phrase new` — issue the recovery phrase: shown once, the screen is
   cleared, the phrase is typed back from the paper and its OpenPGP
   fingerprint shown. Nothing is stored; one phrase serves every vault and
@@ -115,6 +116,12 @@ hardened runtime, so that `DYLD_INSERT_LIBRARIES` cannot load code into it:
     codesign -f -s - -o runtime keyer
     sudo install -d -o root -g wheel -m 0755 /opt/keyer/bin
     sudo install -o root -g wheel -m 0555 keyer /opt/keyer/bin/
+    sudo ln -sf keyer /opt/keyer/bin/keyer-askpass
+    sudo ln -sf keyer /opt/keyer/bin/keyer-ssh
+
+`keyer-askpass` is `SSH_ASKPASS` and `keyer-ssh` is `GIT_SSH_COMMAND` for a
+coding agent: a fingerprint miss or a touch timeout in its `ssh` is
+repeated on the same panel card (docs/design.md, request panel).
 
 The launchd agents go to `/Library/LaunchAgents`, owned by root
 (`contrib/darwin/*.plist`). Call Keyer by its full path in launchers and

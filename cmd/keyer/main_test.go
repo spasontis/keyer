@@ -72,4 +72,8 @@ func TestArgsAskpassName(t *testing.T) {
 	if got := args([]string{"keyer", "status"}); len(got) != 1 || got[0] != "status" {
 		t.Fatalf("%q", got)
 	}
+	// keyer-ssh passes the ssh arguments as is, flags included.
+	if got := args([]string{"/opt/k/keyer-ssh", "-o", "SendEnv=GIT_PROTOCOL", "git@h", "git-upload-pack 'r'"}); len(got) != 5 || got[0] != "ssh" || got[1] != "-o" || got[4] != "git-upload-pack 'r'" {
+		t.Fatalf("%q", got)
+	}
 }

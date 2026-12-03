@@ -32,6 +32,10 @@ type App struct {
 	OpenJournal func(path string) (journal.Writer, error)
 	// TouchTimeout is the touch wait (60 s).
 	TouchTimeout time.Duration
+	// TouchPause is the pause before a repeated touch request (1.5 s).
+	TouchPause time.Duration
+	// sshName is the program keyer ssh looks up in PATH; "" means ssh.
+	sshName string
 	// VaultTimeout is the vault open and create deadline (60 s).
 	VaultTimeout time.Duration
 	// Terminal reports whether a stream is a terminal; nil means term.IsTerminal.

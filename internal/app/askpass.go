@@ -52,7 +52,21 @@ func (a *App) Askpass(ctx context.Context, prompt string) error {
 		}
 		return ErrAskpassRefused
 	}
-	t, shown := a.beginAsk(ctx, subject, a.source())
+	// Under keyer ssh a repeat reuses the card of the first run.
+	statePath := a.sshStatePath()
+	var prev sshState
+	if statePath != "" {
+		prev, _ = readSSHState(statePath)
+	}
+	var t *touchAsk
+	shown := prev.Shown
+	if prev.Open {
+		t = a.attachAsk(prev.ID)
+		t.update(ipc.AskPending, 0)
+	}
+	if t == nil {
+		t, shown = a.beginAsk(ctx, subject, a.source())
+	}
 	if !shown {
 		a.notify(ctx, TouchText(subject))
 	}
@@ -71,6 +85,31 @@ func (a *App) Askpass(ctx context.Context, prompt string) error {
 		c = a.counters(context.WithoutCancel(ctx))
 	}
 	state, left := touchResult(c, a.seenRetries(c), waited)
+	a.askpassEnd(t, statePath, shown, state, left)
+	return nil
+}
+
+// askpassEnd reports the result of one ssh key request. Under keyer ssh
+// with repeats left, a miss or a timeout leaves the card waiting: ssh exits
+// and keyer ssh runs it again. Otherwise the card gets its final state.
+func (a *App) askpassEnd(t *touchAsk, statePath string, shown bool, state string, left int) {
+	st := sshState{Shown: shown, State: state}
+	if t != nil {
+		st.ID = t.id
+	}
+	if statePath != "" && a.sshRepeats() > 0 && (state == ipc.AskMiss || state == ipc.AskTimeout) {
+		if state == ipc.AskMiss {
+			t.update(ipc.AskMiss, left)
+		}
+		st.Open = true
+		if writeSSHState(statePath, st) == nil {
+			return
+		}
+		st.Open = false
+	}
+	if statePath != "" {
+		_ = writeSSHState(statePath, st)
+	}
 	if state == ipc.AskMiss {
 		// ssh does not repeat the key request: a miss ends this one. The
 		// panel gets the miss with the attempts left, then the end.
@@ -78,7 +117,6 @@ func (a *App) Askpass(ctx context.Context, prompt string) error {
 		state, left = ipc.AskFailed, 0
 	}
 	t.update(state, left)
-	return nil
 }
 
 // counters reads the key counters; nil without them (another backend, no

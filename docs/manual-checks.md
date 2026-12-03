@@ -374,7 +374,18 @@ the SSH agent is not cleared.
 5. `keyer open test` from a script (stdin from `/dev/null`).
    Expected: a card `test`, no notification on top of it; green after the
    touch. With the panel stopped: the notification, as in §2.5.
-6. Touch rule. Run `fido2-assert -G` by hand against the key without a
+6. Repeat under `keyer ssh`: `ln -s keyer <dir>/keyer-ssh`; step 2 with
+   `<dir>/keyer-ssh` instead of `ssh`; touch with another finger twice,
+   then with the enrolled finger.
+   Expected: one card, red `Fingerprint not recognized` after each miss,
+   blue again after 1.5 s, green `Accepted` after the third touch; `keyer
+   requests` prints one ID; exit code 0. Three misses: the card ends red,
+   exit code 255, no fourth request. No touch: the card turns blue again
+   after each key timeout, three requests in all.
+7. `GIT_SSH_COMMAND=<dir>/keyer-ssh GIT_SSH_VARIANT=ssh git ls-remote
+   <ssh remote>` without a terminal, as in step 2; one miss, then a touch.
+   Expected: the refs are printed once; no `Permission denied` reaches git.
+8. Touch rule. Run `fido2-assert -G` by hand against the key without a
    panel request (any assertion input).
    Expected: the LED blinks and the panel shows no card — this is the case
    where the user does not touch; the command fails on the key timeout.

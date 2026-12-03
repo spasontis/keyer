@@ -52,9 +52,12 @@ const usage = `keyer — key-bound session vaults
   keyer askpass [<prompt>]                   SSH_ASKPASS for a FIDO key touch (also run as
                                              keyer-askpass): shows the request and its result
                                              in the request panel; refuses other questions
+  keyer ssh [ssh args]                       ssh, repeated up to twice after a fingerprint miss
+                                             or a touch timeout seen by keyer askpass (also run
+                                             as keyer-ssh, for GIT_SSH_COMMAND)
 
 Exit codes: 0 success (for open: the vault is open), 1 error or refusal,
-2 invalid arguments.
+2 invalid arguments; keyer ssh exits with the code of ssh.
 
 Secrets are not accepted as arguments or environment variables: the phrase
 is typed into the terminal or piped to stdin.
@@ -70,8 +73,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	err := dispatch(ctx, app.New(platform.Current()), args(os.Args), os.Stderr)
 	stop()
+	var ee *app.ExitError
 	switch {
 	case err == nil:
+	case errors.As(err, &ee):
+		// keyer ssh: the exit code of ssh, which printed its own error.
+		os.Exit(ee.Code)
 	case errors.Is(err, errUsage):
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -82,11 +89,15 @@ func main() {
 }
 
 // args returns the command line. SSH_ASKPASS takes a program without
-// arguments, so keyer run as keyer-askpass is keyer askpass.
+// arguments, so keyer run as keyer-askpass is keyer askpass; keyer-ssh is
+// keyer ssh, for GIT_SSH_COMMAND without a subcommand word.
 func args(argv []string) []string {
 	name := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
-	if name == "keyer-askpass" {
+	switch name {
+	case "keyer-askpass":
 		return append([]string{"askpass"}, argv[1:]...)
+	case "keyer-ssh":
+		return append([]string{"ssh"}, argv[1:]...)
 	}
 	return argv[1:]
 }
@@ -235,6 +246,9 @@ func dispatch(ctx context.Context, a *app.App, args []string, stderr io.Writer) 
 			prompt = rest[0]
 		}
 		return a.Askpass(ctx, prompt)
+	case "ssh":
+		// The arguments are those of ssh, passed as is: no flag parsing.
+		return a.SSH(ctx, rest)
 	case "help", "-h", "--help":
 		fmt.Fprint(stderr, usage)
 		return nil

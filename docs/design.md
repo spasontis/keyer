@@ -271,7 +271,10 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   user can write anything there.
 - **Requesters.** `keyer open`, `keyer run` and `keyer gpg open` register
   the request before the key request and report each fingerprint miss and
-  the result. A failure to reach the watcher drops the panel, not the open.
+  the result. The key request is repeated up to twice after a fingerprint
+  miss or a touch timeout, after a 1.5 s pause, on the same card; a PIN
+  request is not repeated. A failure to reach the watcher drops the panel,
+  not the open.
 - **`keyer askpass`** (or the same binary named `keyer-askpass`) is
   `SSH_ASKPASS` for a FIDO key touch, set with `SSH_ASKPASS_REQUIRE=force`
   where no terminal is available (an agent). OpenSSH starts it with
@@ -289,6 +292,23 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   `ssh` with a busy error. Other questions (passphrase, host key, PIN) are
   refused with exit code 1, so `ssh` fails as it does without a terminal;
   a PIN question also goes to the panel as `pin`.
+- **`keyer ssh`** (or the same binary named `keyer-ssh`, for
+  `GIT_SSH_COMMAND`) runs `ssh` from `PATH` with its arguments as is and
+  repeats it up to twice after a fingerprint miss or a touch timeout, after
+  a 1.5 s pause: `ssh` does not repeat its key request, and askpass cannot,
+  since the request belongs to `ssh`. The two talk through a state file in
+  a fresh 0700 directory (`KEYER_SSH_STATE`, with the repeats left in
+  `KEYER_SSH_REPEATS`): askpass writes the card ID and the result, and with
+  repeats left a miss or a timeout leaves the card waiting instead of
+  ending it. `ssh` is run again only when it exited with 255 and askpass
+  saw a miss or a timeout in that run: authentication failed, so nothing
+  ran on the server and `ssh` read nothing from standard input, which is
+  passed as the same file to every run. The repeat reuses the card (blue
+  again); a run that does not come (another key logged in, an interrupt)
+  ends the card with `ok` or `failed`. Without askpass (a terminal, a
+  reused `ControlPath` connection) there is no state and no repeat. The
+  exit code is that of `ssh`. A `PATH` lookup that finds Keyer itself is
+  refused.
 - **Panel.** `keyer requests --json` prints the stream, a JSON object per
   line; without `--json`, a text line per change. A panel is a separate
   process reading that stream: the watcher holds secrets and stays free of
@@ -730,7 +750,7 @@ the core interfaces and are selected by file name suffix.
 | Package | Core | Linux | macOS | Windows |
 |---|---|---|---|---|
 | `cmd/keyer` | `main.go` — command parsing | — | — | — |
-| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go`, `touch.go`, `askpass.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
+| `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go`, `touch.go`, `askpass.go`, `sshwrap.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
 | `internal/platform` | `platform.go` — interface set, `Auditor` | `platform_linux.go`, `audit_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
 | `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
 | `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
