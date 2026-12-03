@@ -378,7 +378,7 @@ the SSH agent is not cleared.
    `<dir>/keyer-ssh` instead of `ssh`; touch with another finger twice,
    then with the enrolled finger.
    Expected: one card, red `Fingerprint not recognized` after each miss,
-   blue again after 0.3 s (ssh: after its reconnect), green `Accepted` after the third touch; `keyer
+   blue again after 0.7 s (ssh: after its reconnect), green `Accepted` after the third touch; `keyer
    requests` prints one ID; exit code 0. Three misses: the card ends red,
    exit code 255, no fourth request. No touch: the card turns blue again
    after each key timeout, three requests in all.

@@ -34,8 +34,10 @@ func pinHint(err error, pin bool, retry string) error {
 const touchRepeats = 2
 
 // touchPause is the default pause before a repeat: the panel shows the miss
-// or the timeout before the key waits again.
-const touchPause = 300 * time.Millisecond
+// or the timeout before the key waits again. It covers noticing the red card
+// and placing the finger again (about 0.3 s): a finger still lying askew when
+// the key waits again is read at once and spends another attempt.
+const touchPause = 700 * time.Millisecond
 
 func (a *App) touchPause() time.Duration {
 	if a.TouchPause > 0 {
