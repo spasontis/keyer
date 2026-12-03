@@ -261,7 +261,8 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   `process` with the working directory name), state. Operations on the
   watcher socket: `ask` registers a pending request and returns its ID and
   the number of connected panels, `ask-state` updates it, `follow` streams
-  the pending requests and then every change. States: `pending`, `miss`
+  the pending requests and then every change. States: `pending`, `queued`
+  (waiting for another key request to end, Key queue below), `miss`
   (fingerprint not recognized, the key waits again), and the final `ok`,
   `failed`, `timeout`, `pin` (fingerprint blocked or a PIN asked), `expired`
   (no update for 2 min: the requester was killed). At most 32 pending; a
@@ -327,7 +328,9 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   result, a control socket newer than the run appeared, or 2 min passed),
   not for the session after. The lock is a convenience, not a guard: any
   process of the user can take or ignore it, and a lock that cannot be
-  taken lets the request go on unqueued.
+  taken lets the request go on unqueued. A waiting request with a card
+  sets it to `queued` and repeats that every 30 s; it turns `pending` when
+  the lock is taken or the wait ends.
 - **Reads without a touch.** `KEYER_SSH_NO_TOUCH=1` runs `ssh` only over a
   live shared connection, with `-o PubkeyAuthentication=no -o
   BatchMode=yes` ahead of the arguments, so a connection that closes in
@@ -345,9 +348,9 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   the PIN card after 20 s. A waiting card with no change hides after 70 s
   (longer than the 60 s touch wait), a miss after 15 s: the requester is
   gone, a killed command among them; the watcher would end it only after
-  2 minutes. A request queued behind another (Key queue above) gets a fresh
-  pending state when the key is free, so its card shows again; any later
-  change does the same. `Request gone` shows only on a visible card. It
+  2 minutes. A queued card (Key queue above) is grey, `In queue: another
+  key request goes first`, and hides after 45 s without a change; it turns
+  blue when the key is free. Any later change shows a hidden card again. `Request gone` shows only on a visible card. It
   reconnects 2 s after the stream ends. Linux and Windows
   have no panel yet: the notification fallback stays.
 

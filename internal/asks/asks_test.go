@@ -36,6 +36,17 @@ func TestBeginUpdateStream(t *testing.T) {
 	if got := recv(t, ch); got != a {
 		t.Fatalf("%+v", got)
 	}
+	if err := b.Update(ipc.Ask{ID: a.ID, State: ipc.AskQueued}); err != nil {
+		t.Fatal(err)
+	}
+	if got := recv(t, ch); got.State != ipc.AskQueued || got.Subject != "work" {
+		t.Fatalf("%+v", got)
+	}
+	if snap, _, c2 := b.Subscribe(); len(snap) != 1 || snap[0].State != ipc.AskQueued {
+		t.Fatalf("queued request not in snapshot: %v", snap)
+	} else {
+		c2()
+	}
 	if err := b.Update(ipc.Ask{ID: a.ID, State: ipc.AskMiss, Left: 2}); err != nil {
 		t.Fatal(err)
 	}

@@ -108,7 +108,7 @@ func (b *Broker) Begin(a ipc.Ask) (ipc.Ask, int, error) {
 
 // Update changes the state of a request. A final state removes it.
 func (b *Broker) Update(a ipc.Ask) error {
-	if a.State != ipc.AskPending && a.State != ipc.AskMiss && !final(a.State) {
+	if a.State != ipc.AskPending && a.State != ipc.AskQueued && a.State != ipc.AskMiss && !final(a.State) {
 		return ErrState
 	}
 	if a.State == ipc.AskExpired {

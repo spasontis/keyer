@@ -19,11 +19,12 @@ struct Ask: Decodable {
 }
 
 enum Look {
-    case waiting, success, failure, quiet
+    case waiting, queued, success, failure, quiet
 
     var color: NSColor {
         switch self {
         case .waiting: return .systemBlue
+        case .queued: return .systemGray
         case .success: return .systemGreen
         case .failure: return .systemRed
         case .quiet: return .systemGray
@@ -33,6 +34,7 @@ enum Look {
     var symbol: String {
         switch self {
         case .waiting: return "touchid"
+        case .queued: return "hourglass"
         case .success: return "checkmark.circle.fill"
         case .failure: return "xmark.circle.fill"
         case .quiet: return "clock"
@@ -42,9 +44,12 @@ enum Look {
 
 /// A waiting card with no change for this long hides: its requester is
 /// gone (a killed command). It is longer than the touch wait of Keyer
-/// (60 s); a request queued behind another gets a fresh pending state when
-/// the key is free, and any later change shows the card again.
+/// (60 s); any later change shows the card again.
 let idlePending: TimeInterval = 70
+
+/// A request queued behind another repeats its queued state every 30 s and
+/// turns pending when the key is free; without either the requester is gone.
+let idleQueued: TimeInterval = 45
 
 /// A miss is followed by a repeat within a second (ssh: after its
 /// reconnect) or by the result; without either the requester is gone.
@@ -55,6 +60,8 @@ func describe(_ a: Ask, afterMiss: Int?) -> (Look, String, TimeInterval) {
     switch a.state ?? "" {
     case "pending":
         return (.waiting, "Touch the key", idlePending)
+    case "queued":
+        return (.queued, "In queue: another key request goes first", idleQueued)
     case "miss":
         var t = "Fingerprint not recognized, touch again"
         if let n = a.left, n > 0 { t += " (\(n) left)" }

@@ -48,6 +48,7 @@ const (
 // Ask states.
 const (
 	AskPending = "pending" // waiting for a touch
+	AskQueued  = "queued"  // waiting for another key request to end; no touch yet
 	AskMiss    = "miss"    // fingerprint not recognized, the key waits again
 	AskOK      = "ok"      // touch accepted
 	AskFailed  = "failed"  // the key refused or the command failed

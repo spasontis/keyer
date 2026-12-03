@@ -24,6 +24,10 @@ const (
 	keyLockWait = 2 * time.Minute
 	// keyLockPoll is the interval of the non-blocking lock attempts.
 	keyLockPoll = 100 * time.Millisecond
+	// queueBeat repeats the queued state of a waiting request's card: the
+	// watcher ends a request with no update for asks.Expire, and the panel
+	// hides a queued card with no change after 45 s.
+	queueBeat = 30 * time.Second
 )
 
 // keyLock is a held lock; a nil *keyLock holds nothing.
@@ -48,6 +52,7 @@ func (a *App) lockKey(ctx context.Context) *keyLock {
 	}
 	deadline := time.Now().Add(keyLockWait)
 	said := false
+	var beat time.Time
 	for {
 		ok, err := tryLockFile(f)
 		if err != nil {
@@ -61,6 +66,12 @@ func (a *App) lockKey(ctx context.Context) *keyLock {
 		if !said {
 			a.say("Waiting for another key request to end")
 			said = true
+		}
+		// The card of a waiting request says so: only the card of the
+		// request the key waits for asks for a touch.
+		if now := time.Now(); now.Sub(beat) >= queueBeat {
+			a.asking.update(ipc.AskQueued, 0)
+			beat = now
 		}
 		if time.Now().After(deadline) {
 			f.Close()
@@ -77,8 +88,8 @@ func (a *App) lockKey(ctx context.Context) *keyLock {
 }
 
 // endQueue marks the end of a wait in the queue: the card of a request
-// that waited gets a fresh pending state, so the panel shows it again when
-// the key starts waiting for its touch.
+// that waited turns from queued to pending when the key starts waiting for
+// its touch.
 func (a *App) endQueue(waited bool) {
 	if waited {
 		a.asking.update(ipc.AskPending, 0)

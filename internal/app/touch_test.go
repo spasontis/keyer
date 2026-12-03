@@ -146,8 +146,8 @@ func TestPanelShowsCheckTouch(t *testing.T) {
 	}
 }
 
-// A request queued behind another key request gets a fresh pending state
-// when the key is free: the panel may have hidden its idle card meanwhile.
+// A request queued behind another key request shows a queued card, not a
+// touch request, and turns pending when the key is free.
 func TestQueuedCardPendingAgain(t *testing.T) {
 	e := newEnv(t)
 	e.setup()
@@ -166,6 +166,9 @@ func TestQueuedCardPendingAgain(t *testing.T) {
 	}
 	got := make(chan *keyLock, 1)
 	go func() { got <- b.lockKey(ctx) }()
+	if q := next(t, ch); q.ID != a.ID || q.State != ipc.AskQueued {
+		t.Fatalf("waiting card not queued: %+v", q)
+	}
 	time.Sleep(300 * time.Millisecond)
 	first.release()
 	k := <-got
