@@ -112,3 +112,35 @@ func TestAskState(t *testing.T) {
 		}
 	}
 }
+
+// check has no card of its own: withCard gives it one, the miss and the
+// repeat land on the same card, and the result ends it.
+func TestPanelShowsCheckTouch(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	e.startWatcher()
+	e.a.TouchPause = time.Millisecond
+	ch := e.follow()
+	ctx := ctxT(t)
+	e.p.auth.uvMisses = 1
+	// Other check items fail in the fake environment; the touch is what counts.
+	_ = e.a.Check(ctx, CheckOptions{Touch: true, Key: "key-1"})
+	a := next(t, ch)
+	if a.State != ipc.AskPending || a.Subject != "check key-1" {
+		t.Fatalf("%+v", a)
+	}
+	for _, want := range []string{ipc.AskMiss, ipc.AskPending, ipc.AskOK} {
+		if b := next(t, ch); b.ID != a.ID || b.State != want {
+			t.Fatalf("want %s on card %d: %+v", want, a.ID, b)
+		}
+	}
+	// open keeps its own card: one card per open, not two.
+	e.must(e.a.Open(ctx, "sessions", OpenOptions{}))
+	o := next(t, ch)
+	if o.Subject != "sessions" {
+		t.Fatalf("%+v", o)
+	}
+	if b := next(t, ch); b.ID != o.ID || b.State != ipc.AskOK {
+		t.Fatalf("second card in open: %+v", b)
+	}
+}

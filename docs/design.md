@@ -271,7 +271,10 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   user can write anything there.
 - **Requesters.** `keyer open`, `keyer run` and `keyer gpg open` register
   the request before the key request and report each fingerprint miss and
-  the result. The key request is repeated up to twice after a fingerprint
+  the result. Every other touch Keyer asks for — `keyer check`, `keyer
+  init`, the probe and the creation of `keyer key add`, `keyer slot add` —
+  gets a card of its own the same way, named by the place or `check`: the
+  owner sees each touch on the panel, not only by the key LED. The key request is repeated up to twice after a fingerprint
   miss or a touch timeout, after a 0.7 s pause, on the same card; a PIN
   request is not repeated. A failure to reach the watcher drops the panel,
   not the open.

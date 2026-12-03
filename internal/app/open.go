@@ -230,10 +230,12 @@ func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name str
 		return nil, fmt.Errorf("journal: %w; key not queried", err)
 	}
 	var out *secret.Buffer
-	err := a.retryTouch(ctx, req.PIN, func(tctx context.Context) error {
-		var err error
-		out, err = auth.HMACSecret(tctx, req)
-		return err
+	err := a.withCard(ctx, cardSubject(event, name, label), func() error {
+		return a.retryTouch(ctx, req.PIN, func(tctx context.Context) error {
+			var err error
+			out, err = auth.HMACSecret(tctx, req)
+			return err
+		})
 	})
 	return out, err
 }

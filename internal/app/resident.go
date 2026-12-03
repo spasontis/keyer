@@ -85,10 +85,12 @@ func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name
 		return fido.Discovered{}, fmt.Errorf("journal: %w; key not queried", err)
 	}
 	var d fido.Discovered
-	err := a.retryTouch(ctx, pin, func(tctx context.Context) error {
-		var err error
-		d, err = auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin, Accept: accept})
-		return err
+	err := a.withCard(ctx, cardSubject(event, name, label), func() error {
+		return a.retryTouch(ctx, pin, func(tctx context.Context) error {
+			var err error
+			d, err = auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin, Accept: accept})
+			return err
+		})
 	})
 	return d, err
 }

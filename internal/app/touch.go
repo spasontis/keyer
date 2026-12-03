@@ -9,6 +9,7 @@ import (
 
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/ipc"
+	"github.com/spasontis/keyer/internal/journal"
 )
 
 // askTimeout bounds one call to the watcher about a touch request: the
@@ -70,6 +71,23 @@ func (a *App) beginAsk(ctx context.Context, subject, source string) (t *touchAsk
 	return &touchAsk{cl: cl, id: resp.Ask.ID}, resp.Followers > 0
 }
 
+// withCard runs a key request under a panel card: a command without its
+// own card (check, init, key add, slot add) gets one for subject, so the
+// owner sees every touch Keyer asks for; open and gpg open already hold
+// theirs in a.asking, and their card is kept. The card shows the misses
+// and the repeats of retryTouch and ends with the result.
+func (a *App) withCard(ctx context.Context, subject string, f func() error) error {
+	if a.asking != nil {
+		return f()
+	}
+	t, _ := a.beginAsk(ctx, subject, a.source())
+	a.asking = t
+	err := f()
+	a.asking = nil
+	t.finish(err)
+	return err
+}
+
 // attachAsk returns the registered request id for updates from another
 // process (keyer ssh after keyer askpass); nil without the watcher or id.
 func (a *App) attachAsk(id uint64) *touchAsk {
@@ -113,4 +131,19 @@ func askState(err error) string {
 		return ipc.AskPIN
 	}
 	return ipc.AskFailed
+}
+
+// cardSubject names the card of a command without its own: the place for
+// init and slot add, "check" with the key label for check and the key add
+// probe.
+func cardSubject(event, name, label string) string {
+	switch {
+	case name != "":
+		return name
+	case event == journal.CheckRequest && (label == "" || label == ResidentSlot):
+		return "check"
+	case event == journal.CheckRequest:
+		return "check " + label
+	}
+	return "key " + label
 }

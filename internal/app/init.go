@@ -248,9 +248,11 @@ func (a *App) KeyAdd(ctx context.Context, label string, pin bool) error {
 	a.say("Touch key: creating credential \"%s\"", label)
 	// A repeat after a miss or a timeout reuses uid: a credential the key
 	// did create replaces itself, no second one appears.
-	err = a.retryTouch(ctx, pin, func(tctx context.Context) error {
-		_, err := auth.MakeCredential(tctx, fido.CredentialRequest{RPID: keyslot.RPID, UserName: "keyer", UserID: uid, Resident: true})
-		return err
+	err = a.withCard(ctx, "key add "+label, func() error {
+		return a.retryTouch(ctx, pin, func(tctx context.Context) error {
+			_, err := auth.MakeCredential(tctx, fido.CredentialRequest{RPID: keyslot.RPID, UserName: "keyer", UserID: uid, Resident: true})
+			return err
+		})
 	})
 	if err != nil {
 		return err
