@@ -385,7 +385,23 @@ the SSH agent is not cleared.
 7. `GIT_SSH_COMMAND=<dir>/keyer-ssh GIT_SSH_VARIANT=ssh git ls-remote
    <ssh remote>` without a terminal, as in step 2; one miss, then a touch.
    Expected: the refs are printed once; no `Permission denied` reaches git.
-8. Touch rule. Run `fido2-assert -G` by hand against the key without a
+8. Key queue. `ssh -O exit <host>`; in two terminals, without a terminal
+   on stdin as in step 2, `<dir>/keyer-ssh -T git@<host> </dev/null`,
+   started within a second.
+   Expected: one card; the second prints `Waiting for another key request
+   to end`, then runs over the connection the first opened: one touch in
+   all, both exit 0. With `keyer open test` in the second terminal: two
+   cards, the second waits for the first touch; no `device not found` and
+   no `FIDO_ERR_RX`.
+9. Reads without a touch. `ssh -O exit <host>`; `KEYER_SSH_NO_TOUCH=1
+   <dir>/keyer-ssh -T git@<host> </dev/null`.
+   Expected: `no open shared connection; the key is not asked`, exit
+   code 255, no card, the LED stays dark. After a connection is opened
+   with a touch, the same command runs without a card.
+10. `ssh` linked to Keyer: `ln -s <dir>/keyer <bin>/ssh`, `<bin>` first in
+   `PATH`; `ssh -T git@<host> </dev/null` as in step 6.
+   Expected: as in step 6: the real `ssh` from later in `PATH` runs.
+11. Touch rule. Run `fido2-assert -G` by hand against the key without a
    panel request (any assertion input).
    Expected: the LED blinks and the panel shows no card — this is the case
    where the user does not touch; the command fails on the key timeout.

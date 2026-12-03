@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,6 +34,13 @@ const (
 	envSSHRepeats = "KEYER_SSH_REPEATS"
 	// sshAuthFailed is the ssh exit code of a failed connection or login.
 	sshAuthFailed = 255
+	// envSSHNoTouch=1 runs ssh only over an open shared connection
+	// (ControlMaster): without one keyer ssh exits with 255 and the key is
+	// not asked. For reads an agent makes on its own, such as a fetch
+	// before an answer.
+	envSSHNoTouch = "KEYER_SSH_NO_TOUCH"
+	// sshProbeTimeout bounds ssh -G and ssh -O check.
+	sshProbeTimeout = 10 * time.Second
 )
 
 // sshState is what keyer askpass leaves for keyer ssh: the panel card to
@@ -60,6 +68,29 @@ func (a *App) SSH(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	cp := a.sshControlPath(ctx, prog, args)
+	up := cp != "" && a.sshMasterUp(ctx, prog, cp)
+	if a.getenv(envSSHNoTouch) == "1" {
+		if !up {
+			a.say("keyer ssh: no open shared connection; the key is not asked (%s=1)", envSSHNoTouch)
+			return &ExitError{Code: sshAuthFailed}
+		}
+		// The connection may close before ssh reaches it: then ssh fails
+		// instead of asking for a touch. Command line values come first.
+		args = append([]string{"-o", "PubkeyAuthentication=no", "-o", "BatchMode=yes"}, args...)
+	}
+	// Without a connection ssh will ask the key: queue behind other key
+	// requests, then look again, since the request ahead may have been
+	// a connection to the same host.
+	var lk *keyLock
+	if !up && a.getenv(envSSHNoTouch) != "1" {
+		lk = a.lockKey(ctx)
+		if lk != nil && cp != "" && a.sshMasterUp(ctx, prog, cp) {
+			lk.release()
+			lk = nil
+		}
+	}
+	defer lk.release()
 	dir, err := os.MkdirTemp("", "keyer-ssh-")
 	if err != nil {
 		return err
@@ -68,13 +99,19 @@ func (a *App) SSH(ctx context.Context, args []string) error {
 	path := filepath.Join(dir, "state")
 	for i := 0; ; i++ {
 		_ = os.Remove(path)
+		started := time.Now()
 		cmd := exec.CommandContext(ctx, prog, args...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = a.In, a.Out, a.Err
 		cmd.Env = append(os.Environ(), envSSHState+"="+path, envSSHRepeats+"="+strconv.Itoa(touchRepeats-i))
 		// SIGTERM lets ssh close its connection; a kill follows if it hangs.
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = 5 * time.Second
-		runErr := cmd.Run()
+		var runErr error
+		if lk == nil {
+			runErr = cmd.Run()
+		} else {
+			runErr = a.runReleasing(cmd, lk, path, cp, started)
+		}
 		code := 0
 		var ee *exec.ExitError
 		switch {
@@ -116,26 +153,107 @@ func (a *App) SSH(ctx context.Context, args []string) error {
 	}
 }
 
-// sshProgram finds ssh in PATH, as the shell would, and refuses Keyer
-// itself: keyer-ssh linked as ssh would run itself.
+// runReleasing runs ssh holding the key lock until the key answered: the
+// state file of keyer askpass has a final result, a new control socket
+// appeared (authenticated without askpass, as in a terminal), askpassMax
+// passed, or ssh ended. The session after authentication runs unlocked.
+func (a *App) runReleasing(cmd *exec.Cmd, lk *keyLock, state, cp string, started time.Time) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	tick := time.NewTicker(keyLockPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			lk.release()
+			return err
+		case <-tick.C:
+			if st, err := readSSHState(state); err == nil && !st.Open {
+				lk.release()
+			} else if cp != "" && socketSince(cp, started) {
+				lk.release()
+			} else if time.Since(started) > askpassMax {
+				lk.release()
+			}
+		}
+	}
+}
+
+// socketSince reports a socket at path made at or after t.
+func socketSince(path string, t time.Time) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSocket != 0 && !fi.ModTime().Before(t.Truncate(time.Second))
+}
+
+// sshControlPath returns the shared connection socket ssh would use for
+// args (ssh -G), "" when none is set or ssh cannot tell.
+func (a *App) sshControlPath(ctx context.Context, prog string, args []string) string {
+	pctx, cancel := context.WithTimeout(ctx, sshProbeTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(pctx, prog, append([]string{"-G"}, args...)...).Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if v, ok := strings.CutPrefix(line, "controlpath "); ok {
+			v = strings.TrimSpace(v)
+			if v == "none" || !filepath.IsAbs(v) {
+				return ""
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+// sshMasterUp reports a live shared connection on the socket cp.
+func (a *App) sshMasterUp(ctx context.Context, prog, cp string) bool {
+	pctx, cancel := context.WithTimeout(ctx, sshProbeTimeout)
+	defer cancel()
+	return exec.CommandContext(pctx, prog, "-T", "-S", cp, "-O", "check", "keyer-check").Run() == nil
+}
+
+// sshProgram finds ssh in PATH, as the shell would, skipping Keyer itself:
+// keyer-ssh linked as ssh in a directory ahead of the real ssh makes every
+// ssh call of an agent repeat its touch. A name with a path that is Keyer
+// itself is refused: it would run itself.
 func (a *App) sshProgram() (string, error) {
 	name := a.sshName
 	if name == "" {
 		name = "ssh"
 	}
-	prog, err := exec.LookPath(name)
-	if err != nil {
-		return "", fmt.Errorf("ssh: %w", err)
+	self := ""
+	if p, err := os.Executable(); err == nil {
+		self, _ = filepath.EvalSymlinks(p)
 	}
-	self, err := os.Executable()
-	if err == nil {
-		s, err1 := filepath.EvalSymlinks(self)
-		p, err2 := filepath.EvalSymlinks(prog)
-		if err1 == nil && err2 == nil && s == p {
+	isSelf := func(prog string) bool {
+		p, err := filepath.EvalSymlinks(prog)
+		return self != "" && err == nil && p == self
+	}
+	if strings.ContainsRune(name, filepath.Separator) {
+		prog, err := exec.LookPath(name)
+		if err != nil {
+			return "", fmt.Errorf("ssh: %w", err)
+		}
+		if isSelf(prog) {
 			return "", fmt.Errorf("ssh in PATH is Keyer itself: %s", prog)
 		}
+		return prog, nil
 	}
-	return prog, nil
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		prog, err := exec.LookPath(filepath.Join(dir, name))
+		if err != nil || isSelf(prog) {
+			continue
+		}
+		return prog, nil
+	}
+	return "", fmt.Errorf("ssh: %s not found in PATH apart from Keyer itself", name)
 }
 
 // sshStatePath returns the state file of the keyer ssh run that started

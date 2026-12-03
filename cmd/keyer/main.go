@@ -54,7 +54,10 @@ const usage = `keyer — key-bound session vaults
                                              in the request panel; refuses other questions
   keyer ssh [ssh args]                       ssh, repeated up to twice after a fingerprint miss
                                              or a touch timeout seen by keyer askpass (also run
-                                             as keyer-ssh, for GIT_SSH_COMMAND)
+                                             as keyer-ssh, for GIT_SSH_COMMAND, or as ssh);
+                                             queued behind other key requests; with
+                                             KEYER_SSH_NO_TOUCH=1 only over an open shared
+                                             connection
 
 Exit codes: 0 success (for open: the vault is open), 1 error or refusal,
 2 invalid arguments; keyer ssh exits with the code of ssh.
@@ -90,13 +93,15 @@ func main() {
 
 // args returns the command line. SSH_ASKPASS takes a program without
 // arguments, so keyer run as keyer-askpass is keyer askpass; keyer-ssh is
-// keyer ssh, for GIT_SSH_COMMAND without a subcommand word.
+// keyer ssh, for GIT_SSH_COMMAND without a subcommand word; a link named
+// ssh in a directory ahead of the real ssh in PATH is keyer ssh too, for
+// every ssh call of an agent.
 func args(argv []string) []string {
 	name := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
 	switch name {
 	case "keyer-askpass":
 		return append([]string{"askpass"}, argv[1:]...)
-	case "keyer-ssh":
+	case "keyer-ssh", "ssh":
 		return append([]string{"ssh"}, argv[1:]...)
 	}
 	return argv[1:]

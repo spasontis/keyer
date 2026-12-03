@@ -310,8 +310,30 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   again); a run that does not come (another key logged in, an interrupt)
   ends the card with `ok` or `failed`. Without askpass (a terminal, a
   reused `ControlPath` connection) there is no state and no repeat. The
-  exit code is that of `ssh`. A `PATH` lookup that finds Keyer itself is
-  refused.
+  exit code is that of `ssh`. The `PATH` lookup skips Keyer itself, so a
+  link named `ssh` to Keyer in a directory ahead of the real `ssh` makes
+  every `ssh` call of an agent `keyer ssh`; a path that names Keyer itself
+  is refused.
+- **Key queue.** The key answers one request at a time: a second request
+  while the first waits for a touch fails with a busy, `device not found`
+  or `FIDO_ERR_RX` error, and two `ssh` runs to one host without a shared
+  connection each ask for a touch. Every key request of Keyer (the whole
+  repeat loop) and every `keyer ssh` run without a live shared connection
+  first take one `flock` per user, `<run>/key.lock`, waiting up to 2 min.
+  `keyer ssh` finds the connection with `ssh -G` (`controlpath`) and `ssh
+  -S <path> -O check`, and looks again after the wait: the request ahead
+  may have opened the connection to the same host, and then no touch is
+  asked. It holds the lock until the key answered (askpass wrote a final
+  result, a control socket newer than the run appeared, or 2 min passed),
+  not for the session after. The lock is a convenience, not a guard: any
+  process of the user can take or ignore it, and a lock that cannot be
+  taken lets the request go on unqueued.
+- **Reads without a touch.** `KEYER_SSH_NO_TOUCH=1` runs `ssh` only over a
+  live shared connection, with `-o PubkeyAuthentication=no -o
+  BatchMode=yes` ahead of the arguments, so a connection that closes in
+  between fails instead of asking for a touch; without one `keyer ssh`
+  exits with 255 and the key is not asked. For reads an agent makes on its
+  own, such as a fetch before an answer.
 - **Panel.** `keyer requests --json` prints the stream, a JSON object per
   line; without `--json`, a text line per change. A panel is a separate
   process reading that stream: the watcher holds secrets and stays free of

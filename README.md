@@ -121,7 +121,11 @@ hardened runtime, so that `DYLD_INSERT_LIBRARIES` cannot load code into it:
 
 `keyer-askpass` is `SSH_ASKPASS` and `keyer-ssh` is `GIT_SSH_COMMAND` for a
 coding agent: a fingerprint miss or a touch timeout in its `ssh` is
-repeated on the same panel card (docs/design.md, request panel).
+repeated on the same panel card (docs/design.md, request panel). A link
+named `ssh` to `/opt/keyer/bin/keyer` in a directory ahead of the real
+`ssh` in the agent's `PATH` does the same for its plain `ssh` calls.
+`KEYER_SSH_NO_TOUCH=1` limits a call to an open shared connection: for
+reads the agent makes on its own, no touch is asked.
 
 The launchd agents go to `/Library/LaunchAgents`, owned by root
 (`contrib/darwin/*.plist`). Call Keyer by its full path in launchers and

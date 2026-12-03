@@ -59,6 +59,9 @@ func touchTimedOut(ctx context.Context, err error) bool {
 // or a touch timeout, after a short pause and each time with a fresh touch
 // timeout. With pin there is no repeat: a wrong PIN is not retried blindly.
 func (a *App) retryTouch(ctx context.Context, pin bool, f func(context.Context) error) error {
+	// Queued behind another key request, the repeats included (keylock.go).
+	lk := a.lockKey(ctx)
+	defer lk.release()
 	for i := 0; ; i++ {
 		tctx, cancel := context.WithTimeout(ctx, a.touchTimeout())
 		err := f(tctx)

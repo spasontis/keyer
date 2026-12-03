@@ -76,4 +76,8 @@ func TestArgsAskpassName(t *testing.T) {
 	if got := args([]string{"/opt/k/keyer-ssh", "-o", "SendEnv=GIT_PROTOCOL", "git@h", "git-upload-pack 'r'"}); len(got) != 5 || got[0] != "ssh" || got[1] != "-o" || got[4] != "git-upload-pack 'r'" {
 		t.Fatalf("%q", got)
 	}
+	// A link named ssh is keyer ssh.
+	if got := args([]string{"/home/u/agent-bin/ssh", "feeds-prod", "uptime"}); len(got) != 3 || got[0] != "ssh" || got[1] != "feeds-prod" {
+		t.Fatalf("%q", got)
+	}
 }

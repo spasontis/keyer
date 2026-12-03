@@ -17,7 +17,17 @@ import (
 // fakeSSH is an ssh stand-in. PLAN lists the runs as state:code; a state
 // other than none is written to the state file as keyer askpass writes it,
 // open while repeats are left. A run with code 0 copies stdin to stdout.
+//
+// Probes: ssh -G prints FAKE_CP as the control path; ssh -T -S <path> -O
+// check succeeds while the file up exists in FAKE_DIR. Probes are not runs.
+// Every run appends its arguments to args; HOLD seconds of sleep follow the
+// state write.
 const fakeSSH = `#!/bin/sh
+case "$1" in
+-G) [ -n "$FAKE_CP" ] && echo "controlpath $FAKE_CP"; exit 0 ;;
+-T) if [ "$2" = -S ]; then [ -e "$FAKE_DIR/up" ] && exit 0; exit 255; fi ;;
+esac
+echo "$*" >> "$FAKE_DIR/args"
 n=$(cat "$FAKE_DIR/n" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "$FAKE_DIR/n"
@@ -32,6 +42,7 @@ if [ "$state" != none ]; then
   fi
   printf '{"state":"%s","open":%s}' "$state" "$open" > "$KEYER_SSH_STATE"
 fi
+[ -n "$HOLD" ] && sleep "$HOLD"
 if [ "$code" = 0 ]; then cat; fi
 exit "$code"
 `
@@ -274,4 +285,165 @@ func (w signalWriter) Write(p []byte) (int, error) {
 		close(w.ch)
 	}
 	return len(p), nil
+}
+
+// fakeSSHEnv writes the ssh stand-in and returns its directory.
+func fakeSSHEnv(t *testing.T, e *env, plan string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script stand-in")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(script, []byte(fakeSSH), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_DIR", dir)
+	t.Setenv("FAKE_CP", filepath.Join(dir, "cm"))
+	t.Setenv("PLAN", plan)
+	t.Setenv("HOLD", "")
+	e.a.In, e.a.Out, e.a.sshName = nil, &bytes.Buffer{}, script
+	return dir
+}
+
+func runs(dir string) []string {
+	b, _ := os.ReadFile(filepath.Join(dir, "args"))
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+// TestSSHNoTouch: without an open shared connection ssh does not run; with
+// one it runs with public key authentication off, so a connection that
+// closes in between fails instead of asking for a touch.
+func TestSSHNoTouch(t *testing.T) {
+	e := newEnv(t)
+	dir := fakeSSHEnv(t, e, "none:0")
+	e.a.Getenv = func(k string) string {
+		if k == envSSHNoTouch {
+			return "1"
+		}
+		return os.Getenv(k)
+	}
+	err := e.a.SSH(ctxT(t), []string{"git@host", "git-upload-pack"})
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code != sshAuthFailed {
+		t.Fatalf("no connection: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "args")); err == nil {
+		t.Fatal("ssh ran without a connection")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "up"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.SSH(ctxT(t), []string{"git@host", "git-upload-pack"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := runs(dir); len(got) != 1 || got[0] != "-o PubkeyAuthentication=no -o BatchMode=yes git@host git-upload-pack" {
+		t.Fatalf("runs %q", got)
+	}
+}
+
+// TestSSHLockReleasedAfterTouch: a run that will authenticate holds the
+// key lock until askpass reported the result, not for the session after.
+func TestSSHLockReleasedAfterTouch(t *testing.T) {
+	e := newEnv(t)
+	fakeSSHEnv(t, e, "ok:0")
+	t.Setenv("HOLD", "3")
+	done := make(chan error, 1)
+	go func() { done <- e.a.SSH(ctxT(t), []string{"-T", "git@host"}) }()
+	other := &App{P: e.a.P, Err: &bytes.Buffer{}}
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	lk := other.lockKey(ctxT(t))
+	if lk == nil {
+		t.Fatal("lock not taken")
+	}
+	lk.release()
+	if w := time.Since(start); w > 2*time.Second {
+		t.Fatalf("lock held into the session: waited %v", w)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSSHQueueSeesConnection: a run queued behind another key request
+// takes the connection that request opened and asks no touch.
+func TestSSHQueueSeesConnection(t *testing.T) {
+	e := newEnv(t)
+	dir := fakeSSHEnv(t, e, "none:0")
+	lk := e.a.lockKey(ctxT(t))
+	if lk == nil {
+		t.Fatal("lock not taken")
+	}
+	done := make(chan error, 1)
+	b := &App{P: e.a.P, Err: &bytes.Buffer{}, sshName: e.a.sshName}
+	go func() { done <- b.SSH(ctxT(t), []string{"-T", "git@host"}) }()
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "args")); err == nil {
+		t.Fatal("ssh ran while another request held the key")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "up"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lk.release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := runs(dir); len(got) != 1 {
+		t.Fatalf("runs %q", got)
+	}
+}
+
+// TestKeyLockWaits: a second holder waits for the first.
+func TestKeyLockWaits(t *testing.T) {
+	e := newEnv(t)
+	first := e.a.lockKey(ctxT(t))
+	if first == nil {
+		t.Fatal("lock not taken")
+	}
+	got := make(chan *keyLock, 1)
+	go func() { got <- (&App{P: e.a.P, Err: &bytes.Buffer{}}).lockKey(ctxT(t)) }()
+	select {
+	case <-got:
+		t.Fatal("second holder did not wait")
+	case <-time.After(300 * time.Millisecond):
+	}
+	first.release()
+	select {
+	case k := <-got:
+		if k == nil {
+			t.Fatal("second holder got nothing")
+		}
+		k.release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("second holder still waits")
+	}
+}
+
+// TestSSHProgramSkipsSelf: keyer-ssh linked as ssh ahead of the real one
+// in PATH runs the real one.
+func TestSSHProgramSkipsSelf(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	front, back := t.TempDir(), t.TempDir()
+	if err := os.Symlink(self, filepath.Join(front, "ssh")); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(back, "ssh")
+	if err := os.WriteFile(real, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", front+string(os.PathListSeparator)+back)
+	if got, err := (&App{}).sshProgram(); err != nil || got != real {
+		t.Fatalf("got %q, %v; expected %q", got, err, real)
+	}
+	t.Setenv("PATH", front)
+	if _, err := (&App{}).sshProgram(); err == nil {
+		t.Fatal("only Keyer in PATH: no error")
+	}
 }
