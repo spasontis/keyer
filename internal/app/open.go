@@ -33,8 +33,9 @@ type OpenOptions struct {
 var ErrNotArmed = errors.New("open refused: watcher not armed or no key")
 
 // Open opens the vault of a place. Order: process hardening, journal,
-// watcher, header, journal entry, key request, header MAC check, mount,
-// vault label, watcher registration. A failure after mount closes the vault.
+// watcher, header, place lock, state, journal entry, key request, header
+// MAC check, mount, vault label, watcher registration. A failure after
+// mount closes the vault.
 func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) {
 	if o.PIN && o.Phrase {
 		return errors.New("--pin and --phrase are mutually exclusive")
@@ -72,6 +73,13 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 	if err != nil {
 		return fail("", err)
 	}
+	// One open of a place at a time: the state below is checked again
+	// after another open of the place ends (keylock.go).
+	pl, err := a.lockPlace(ctx, l, name)
+	if err != nil {
+		return fail("", err)
+	}
+	defer pl.release()
 	cur, serr := p.v.State(ctx)
 	if serr == nil && cur == vault.StateOpen {
 		if err := vault.CheckID(p.v.MountPoint(), h.VaultID); err != nil {

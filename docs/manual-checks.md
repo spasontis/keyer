@@ -398,7 +398,9 @@ the SSH agent is not cleared.
    all, both exit 0. With `keyer open test` in the second terminal: two
    cards, the second grey `In queue: another key request goes first` until
    the first touch, then blue `Touch the key`; no `device not found` and
-   no `FIDO_ERR_RX`.
+   no `FIDO_ERR_RX`. With `keyer open test` in both terminals, the place
+   closed: the second prints `Waiting for another open of test to end`, then
+   `ok: test already open`; one touch in all, `test` stays open.
 9. Reads without a touch. `ssh -O exit <host>`; `KEYER_SSH_NO_TOUCH=1
    <dir>/keyer-ssh -T git@<host> </dev/null`.
    Expected: `no open shared connection; the key is not asked`, exit

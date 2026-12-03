@@ -328,7 +328,13 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   result, a control socket newer than the run appeared, or 2 min passed),
   not for the session after. The lock is a convenience, not a guard: any
   process of the user can take or ignore it, and a lock that cannot be
-  taken lets the request go on unqueued. A waiting request with a card
+  taken lets the request go on unqueued. Opens of one place also queue as
+  a whole, `<run>/open-<place>.lock`, from the state check to the watcher
+  registration, waiting up to 6 min: a second open (`keyer open`, `keyer
+  run`) finds the place open after the first and asks no touch, instead of
+  failing on the attached image and closing the vault the first mounted. A
+  holder past the wait fails the open and leaves the vault as it is. A
+  waiting request with a card
   sets it to `queued` and repeats that every 30 s; it turns `pending` when
   the lock is taken or the wait ends.
 - **Reads without a touch.** `KEYER_SSH_NO_TOUCH=1` runs `ssh` only over a
