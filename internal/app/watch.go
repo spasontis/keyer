@@ -88,7 +88,15 @@ func (a *App) watch(ctx context.Context, ready func(*watch.Watcher)) error {
 	}
 	// Touch requests for the request panel: names only, kept apart from the
 	// place state, so a failure here leaves opening and closing as they are.
-	var broker asks.Broker
+	// Every request and state change goes to the journal too: the panel
+	// keeps nothing, and a burst of requests must be traceable afterwards.
+	broker := asks.Broker{Log: func(k ipc.Ask) {
+		e := journal.Entry{Event: journal.TouchAsk, Ask: k.ID, Subject: k.Subject, Source: k.Source, State: k.State}
+		if k.Left > 0 {
+			e.Detail = fmt.Sprintf("attempts left %d", k.Left)
+		}
+		_ = j.Write(e)
+	}}
 	srv := &ipc.Server{Path: l.Socket(), Guard: guard, Follow: func(ctx context.Context, send func(ipc.Response) error) {
 		followAsks(ctx, &broker, send)
 	}, Handler: ipc.HandlerFunc(func(ctx context.Context, req ipc.Request) ipc.Response {

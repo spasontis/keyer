@@ -42,6 +42,12 @@ type item struct {
 type Broker struct {
 	// Expire overrides the expiry (tests); 0 means Expire.
 	Expire time.Duration
+	// Log, when set, receives every new request and every change of its
+	// state, outside the broker lock; the expiry timer calls it from its own
+	// goroutine. A repeated update with the
+	// same state (a queue heartbeat) is not passed. It must not block for
+	// long: the requester waits for the answer.
+	Log func(ipc.Ask)
 
 	mu    sync.Mutex
 	next  uint64
@@ -91,10 +97,11 @@ func final(state string) bool {
 // number of connected panels.
 func (b *Broker) Begin(a ipc.Ask) (ipc.Ask, int, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.init()
 	if len(b.items) >= MaxPending {
-		return ipc.Ask{}, len(b.subs), ErrFull
+		n := len(b.subs)
+		b.mu.Unlock()
+		return ipc.Ask{}, n, ErrFull
 	}
 	b.next++
 	a = ipc.Ask{ID: b.next, Subject: Clean(a.Subject), Source: Clean(a.Source), State: ipc.AskPending}
@@ -103,7 +110,17 @@ func (b *Broker) Begin(a ipc.Ask) (ipc.Ask, int, error) {
 	it.timer = time.AfterFunc(b.expire(), func() { b.expireOne(id) })
 	b.items[id] = it
 	b.publish(a)
-	return a, len(b.subs), nil
+	n := len(b.subs)
+	b.mu.Unlock()
+	b.log(a)
+	return a, n, nil
+}
+
+// log passes a change to Log; b.mu is not held.
+func (b *Broker) log(a ipc.Ask) {
+	if b.Log != nil {
+		b.Log(a)
+	}
 }
 
 // Update changes the state of a request. A final state removes it.
@@ -115,12 +132,13 @@ func (b *Broker) Update(a ipc.Ask) error {
 		return ErrState
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.init()
 	it, ok := b.items[a.ID]
 	if !ok {
+		b.mu.Unlock()
 		return ErrUnknown
 	}
+	before := it.ask
 	it.ask.State = a.State
 	it.ask.Left = 0
 	if a.State == ipc.AskMiss && a.Left > 0 {
@@ -133,20 +151,28 @@ func (b *Broker) Update(a ipc.Ask) error {
 		it.timer.Reset(b.expire())
 	}
 	b.publish(it.ask)
+	after := it.ask
+	b.mu.Unlock()
+	if after != before {
+		b.log(after)
+	}
 	return nil
 }
 
 func (b *Broker) expireOne(id uint64) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	it, ok := b.items[id]
 	if !ok {
+		b.mu.Unlock()
 		return
 	}
 	delete(b.items, id)
 	it.ask.State = ipc.AskExpired
 	it.ask.Left = 0
 	b.publish(it.ask)
+	a := it.ask
+	b.mu.Unlock()
+	b.log(a)
 }
 
 // publish sends a change to every panel; b.mu is held. A full panel queue

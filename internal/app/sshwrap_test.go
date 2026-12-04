@@ -394,6 +394,43 @@ func TestSSHQueueSeesConnection(t *testing.T) {
 	}
 }
 
+// TestSSHRepeatQueues: a repeat after a miss waits for the key lock like
+// the first run; another request that took the key in between goes first.
+func TestSSHRepeatQueues(t *testing.T) {
+	e := newEnv(t)
+	dir := fakeSSHEnv(t, e, "miss:255,ok:0")
+	done := make(chan error, 1)
+	b := &App{P: e.a.P, Err: &bytes.Buffer{}, sshName: e.a.sshName}
+	go func() { done <- b.SSH(ctxT(t), []string{"-T", "git@host"}) }()
+	// The other request takes the key in the pause after the first run.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "n")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first run did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	other := (&App{P: e.a.P, Err: &bytes.Buffer{}}).lockKey(ctxT(t))
+	if other == nil {
+		t.Fatal("other request got no lock")
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if got := runs(dir); len(got) != 1 {
+		other.release()
+		t.Fatalf("repeat ran while another request held the key: %q", got)
+	}
+	other.release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := runs(dir); len(got) != 2 {
+		t.Fatalf("runs %q", got)
+	}
+}
+
 // TestKeyLockWaits: a second holder waits for the first.
 func TestKeyLockWaits(t *testing.T) {
 	e := newEnv(t)

@@ -43,6 +43,9 @@ const (
 	GPGRequest   = "gpg-request"
 	GPGOpen      = "gpg-open"
 	GPGClose     = "gpg-close"
+	// TouchAsk is a touch request shown by the panel: a new one or a change
+	// of its state (pending, queued, miss, ok, failed, timeout, pin, expired).
+	TouchAsk = "touch-ask"
 )
 
 // Results.
@@ -62,7 +65,12 @@ type Entry struct {
 	PID    int    `json:"pid"`
 	Result string `json:"result,omitempty"`
 	Detail string `json:"detail,omitempty"`
-	Prev   string `json:"prev"`
+	// Ask, Subject, Source and State describe a touch request (TouchAsk).
+	Ask     uint64 `json:"ask,omitempty"`
+	Subject string `json:"subject,omitempty"`
+	Source  string `json:"source,omitempty"`
+	State   string `json:"state,omitempty"`
+	Prev    string `json:"prev"`
 }
 
 // Writer — journal writer. A write error means the action is refused.

@@ -2,6 +2,7 @@ package asks
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,5 +148,45 @@ func TestClean(t *testing.T) {
 	long := strings.Repeat("\u00e9", 100)
 	if got := Clean(long); len(got) > MaxText || !strings.HasPrefix(long, got) {
 		t.Fatalf("%d", len(got))
+	}
+}
+
+// TestLog: every new request and state change reaches Log once, in order;
+// a repeated state is not passed.
+func TestLog(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		got []string
+	)
+	b := Broker{Expire: 50 * time.Millisecond}
+	done := make(chan struct{})
+	b.Log = func(a ipc.Ask) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, a.Subject+":"+a.State)
+		if a.State == ipc.AskExpired {
+			close(done)
+		}
+	}
+	a, _, err := b.Begin(ipc.Ask{Subject: "host", Source: "agent repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []string{ipc.AskQueued, ipc.AskQueued, ipc.AskPending, ipc.AskMiss, ipc.AskOK} {
+		if err := b.Update(ipc.Ask{ID: a.ID, State: st}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.Begin(ipc.Ask{Subject: "gone"})
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no expiry logged")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := "host:pending host:queued host:pending host:miss host:ok gone:pending gone:expired"
+	if s := strings.Join(got, " "); s != want {
+		t.Fatalf("log %q, expected %q", s, want)
 	}
 }

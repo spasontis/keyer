@@ -337,6 +337,9 @@ LED, and `ssh` prints its touch prompt only to a terminal.
   waiting request with a card
   sets it to `queued` and repeats that every 30 s; it turns `pending` when
   the lock is taken or the wait ends.
+  A repeat of `keyer ssh` after a miss or a timeout queues again: the lock
+  is let go when the key answers, and a repeat without it meets a request
+  of another session at the key (`device not found`).
 - **Reads without a touch.** `KEYER_SSH_NO_TOUCH=1` runs `ssh` only over a
   live shared connection, with `-o PubkeyAuthentication=no -o
   BatchMode=yes` ahead of the arguments, so a connection that closes in
@@ -708,6 +711,12 @@ of any place in the plan the screen is locked once before the first group.
   for a resident credential, of the user ID, pid, result, `prev` — SHA-256 of
   the previous line. The `key add` probe is a `check-request`. OpenPGP
   fingerprints are not recorded.
+- Every touch request the panel shows is a `touch-ask` line written by the
+  watcher: request number, subject (place or SSH host), source (`agent`,
+  `terminal` or `process` with the directory name), state (`pending`,
+  `queued`, `miss` with the attempts left, `ok`, `failed`, `timeout`,
+  `pin`, `expired`). A queue heartbeat with an unchanged state is not
+  written. A write error does not stop the request.
 - The journal contains no secrets, salts, hmac-secret output or paths inside
   the vault. It contains no settings data either: a service is `service-N`
   (numbered through the whole close plan), a stop error is an exit code

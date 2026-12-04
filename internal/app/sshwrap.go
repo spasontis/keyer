@@ -83,14 +83,16 @@ func (a *App) SSH(ctx context.Context, args []string) error {
 	// requests, then look again, since the request ahead may have been
 	// a connection to the same host.
 	var lk *keyLock
-	if !up && a.getenv(envSSHNoTouch) != "1" {
+	queue := !up && a.getenv(envSSHNoTouch) != "1"
+	if queue {
 		lk = a.lockKey(ctx)
 		if lk != nil && cp != "" && a.sshMasterUp(ctx, prog, cp) {
 			lk.release()
 			lk = nil
+			queue = false
 		}
 	}
-	defer lk.release()
+	defer func() { lk.release() }()
 	dir, err := os.MkdirTemp("", "keyer-ssh-")
 	if err != nil {
 		return err
@@ -136,6 +138,13 @@ func (a *App) SSH(ctx context.Context, args []string) error {
 			}
 		}
 		if retry {
+			// The lock was let go when the key answered; a repeat asks the
+			// key again and queues like the first run, or a request of
+			// another session meets it at the key (device not found).
+			if queue {
+				lk.release()
+				lk = a.lockKey(ctx)
+			}
 			continue
 		}
 		if st.Open {
