@@ -39,8 +39,8 @@ func TestDispatchUsage(t *testing.T) {
 		{"gpg", "public", "--generation"},
 		{"gpg", "public", "--generation", "0"},
 		{"gpg", "public", "--generation", "x"},
-		{"gpg", "open"},
 		{"gpg", "open", "a", "b"},
+		{"gpg", "close", "a", "b"},
 		{"gpg", "close", "a", "--phrase"},
 		{"gpg", "open", "a", "--passphrase", "x"},
 	}
@@ -54,7 +54,8 @@ func TestDispatchUsage(t *testing.T) {
 		t.Fatalf("open --phrase: %v", err)
 	}
 	for _, args := range [][]string{{"open", "a", "--if-closed"}, {"run", "a/b"}, {"run", "b", "--x"},
-		{"gpg", "public", "--phrase", "--generation", "2"}, {"gpg", "open", "a", "--pin"}, {"gpg", "close", "a"}} {
+		{"gpg", "public", "--phrase", "--generation", "2"}, {"gpg", "open", "a", "--pin"}, {"gpg", "close", "a"},
+		{"gpg", "open"}, {"gpg", "open", "--generation", "2"}, {"gpg", "close"}} {
 		if err := dispatch(context.Background(), a, args, &bytes.Buffer{}); errors.Is(err, errUsage) || err == nil {
 			t.Errorf("%q: %v", args, err)
 		}

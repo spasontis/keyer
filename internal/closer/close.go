@@ -86,6 +86,10 @@ type Plan struct {
 	Groups []Group
 	// SSHControlDirs — ControlPath directories; sockets in them are closed.
 	SSHControlDirs []string
+	// GPGHomes — GnuPG homes outside the vaults (keyer gpg open without a
+	// place): their agents are stopped and the homes removed after the
+	// groups, before the SSH step.
+	GPGHomes []string
 	// AgentClear — ssh-add -D.
 	AgentClear bool
 	// LockScreen — screen lock.
@@ -238,6 +242,9 @@ func (c *Closer) Close(ctx context.Context, p Plan) *Report {
 	next := 0
 	for _, g := range p.Groups {
 		c.closeGroup(ctx, base, rep, g, &next)
+	}
+	for _, home := range p.GPGHomes {
+		c.closeGPGHome(base, rep, home)
 	}
 	if len(p.SSHControlDirs) > 0 || p.AgentClear {
 		sctx, scancel := context.WithTimeout(base, c.StepTimeout)

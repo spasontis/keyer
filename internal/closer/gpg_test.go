@@ -137,3 +137,43 @@ func TestCloseGPGHangBounded(t *testing.T) {
 		t.Fatal("close blocked on the GnuPG step")
 	}
 }
+
+// A GnuPG home outside the vaults: stopped and removed after the groups and
+// before the SSH step; a missing home gets no step.
+func TestCloseSessionGPGHome(t *testing.T) {
+	tr := &trace{}
+	c, _ := newCloser(tr, newProcs(tr))
+	c.Tools.GPGConf = fk("gpgconf")
+	c.Tools.SSHAdd = fk("ssh-add")
+	v := openFake(t, tr, "plain")
+	home := filepath.Join(t.TempDir(), "gpg")
+	if err := os.MkdirAll(filepath.Join(home, "private-keys-v1.d"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "gpg")
+	rep := c.Close(context.Background(), Plan{Groups: []Group{{Vaults: []vault.Vault{v}}}, GPGHomes: []string{home, missing}, AgentClear: true})
+	if err := rep.Err(); err != nil {
+		t.Fatal(err)
+	}
+	kill := tr.index("run " + fk("gpgconf") + " --homedir " + home + " --kill all")
+	unmount := tr.index("vault plain force=false")
+	ssh := tr.index("run " + fk("ssh-add") + " -D")
+	if kill < 0 || unmount < 0 || ssh < 0 || kill < unmount || kill > ssh {
+		t.Fatalf("order: unmount %d, gpgconf %d, ssh-add %d:\n%s", unmount, kill, ssh, tr)
+	}
+	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("GnuPG home left: %v", err)
+	}
+	n := 0
+	for _, s := range rep.Steps {
+		if s.Step == StepGPG {
+			n++
+			if s.Name != SessionGPG {
+				t.Fatalf("gpg step for %s", s.Name)
+			}
+		}
+	}
+	if n != 1 || strings.Count(tr.String(), "gpgconf") != 1 {
+		t.Fatalf("gpg steps %d:\n%s", n, tr)
+	}
+}

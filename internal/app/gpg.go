@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/spasontis/keyer/internal/closer"
+	"github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/ipc"
 	"github.com/spasontis/keyer/internal/journal"
 	"github.com/spasontis/keyer/internal/openpgpkey"
+	"github.com/spasontis/keyer/internal/platform"
 	"github.com/spasontis/keyer/internal/secret"
 	"github.com/spasontis/keyer/internal/vault"
 )
@@ -132,12 +134,15 @@ func (a *App) GPGPublic(ctx context.Context, o GPGOptions) error {
 	return nil
 }
 
-// GPGOpen implements keyer gpg open <place>: the derived secret key goes to
-// a gpg-agent whose GnuPG home is inside the open vault of the place, so the
-// key file gpg-agent writes is encrypted at rest with the vault and goes
-// away with it. The close sequence stops that agent and removes the home
-// before the unmount, on keyer close and on key removal alike. The GnuPG
-// home path is printed to stdout for GNUPGHOME.
+// GPGOpen implements keyer gpg open [<place>]. With a place, the derived
+// secret key goes to a gpg-agent whose GnuPG home is inside the open vault
+// of the place, so the key file gpg-agent writes is encrypted at rest with
+// the vault and goes away with it. Without a place, the home is in the
+// runtime directory, which must be held in RAM with swap encrypted or in
+// RAM (sessionGPG): no vault is needed, so a new machine decrypts with the
+// key alone. The close sequence stops that agent and removes the home, on
+// keyer close and on key removal alike. The GnuPG home path is printed to
+// stdout for GNUPGHOME.
 func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error) {
 	if err := a.P.Harden(); err != nil {
 		return fmt.Errorf("process hardening: %w", err)
@@ -172,18 +177,28 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 	if !st.Healthy || !st.KeyPresent {
 		return fail(ErrNotArmed)
 	}
-	p, h, err := a.placeWithHeader(l, name)
-	if err != nil {
-		return fail(err)
+	var home, rpath string
+	what := name
+	if name == "" {
+		what = "the session"
+		if home, err = a.sessionGPG(ctx, l); err != nil {
+			return fail(err)
+		}
+		rpath = sessionRecipientsPath(l)
+	} else {
+		p, h, err := a.placeWithHeader(l, name)
+		if err != nil {
+			return fail(err)
+		}
+		if cur, err := p.v.State(ctx); err != nil || cur != vault.StateOpen {
+			return fail(fmt.Errorf("place %q is not open: keyer open %s first", name, name))
+		}
+		mnt := p.v.MountPoint()
+		if err := vault.CheckID(mnt, h.VaultID); err != nil {
+			return fail(err)
+		}
+		home, rpath = vault.GPGHome(mnt), vault.GPGRecipientsPath(mnt)
 	}
-	if cur, err := p.v.State(ctx); err != nil || cur != vault.StateOpen {
-		return fail(fmt.Errorf("place %q is not open: keyer open %s first", name, name))
-	}
-	mnt := p.v.MountPoint()
-	if err := vault.CheckID(mnt, h.VaultID); err != nil {
-		return fail(err)
-	}
-	home := vault.GPGHome(mnt)
 	if n := len(home) + len(gpgLongSocket); n >= gpgSocketMax {
 		return fail(fmt.Errorf("GnuPG home %s: agent socket path %d bytes, limit %d", home, n, gpgSocketMax-1))
 	}
@@ -202,7 +217,7 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		if err != nil {
 			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gpgTimeout)
 			if serr := closer.StopGPG(sctx, a.P.Runner(), tools.GPGConf, home); serr != nil {
-				a.say("error: GnuPG home of %s not removed: %v", name, serr)
+				a.say("error: GnuPG home of %s not removed: %v", what, serr)
 			}
 			cancel()
 		}
@@ -221,11 +236,10 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		defer cancel()
 		return a.runGPG(gctx, argv, stdin)
 	}
-	rpath := vault.GPGRecipientsPath(mnt)
 	rdata, rerr := readLimited(rpath, gpgRecipientsMax)
 	switch {
 	case errors.Is(rerr, os.ErrNotExist):
-		a.say("WARNING: %s: no recipients file %s; only the derived key is imported", name, rpath)
+		a.say("WARNING: %s: no recipients file %s; only the derived key is imported", what, rpath)
 	case rerr != nil:
 		return fail(fmt.Errorf("recipients file: %w", rerr))
 	default:
@@ -269,12 +283,13 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		return fmt.Errorf("journal: %w", err)
 	}
 	fmt.Fprintln(a.Out, home)
-	a.say("ok: OpenPGP key %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, name)
+	a.say("ok: OpenPGP key %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, what)
 	return nil
 }
 
-// GPGClose implements keyer gpg close <place>: stops the agent of the GnuPG
-// home in the place and removes the home, without closing the place.
+// GPGClose implements keyer gpg close [<place>]: stops the agent of the
+// GnuPG home in the place, or of the session home without a place, and
+// removes the home, without closing the place.
 func (a *App) GPGClose(ctx context.Context, name string) error {
 	l, err := a.layout()
 	if err != nil {
@@ -285,16 +300,20 @@ func (a *App) GPGClose(ctx context.Context, name string) error {
 		return err
 	}
 	defer closeJ()
-	p, _, err := a.placeWithHeader(l, name)
-	if err != nil {
-		return err
-	}
-	if cur, err := p.v.State(ctx); err != nil || cur != vault.StateOpen {
-		a.say("ok: %s is not open; its GnuPG home is removed at the next gpg open or close", name)
-		return nil
+	home, what := sessionGPGHome(l), "the session"
+	if name != "" {
+		p, _, err := a.placeWithHeader(l, name)
+		if err != nil {
+			return err
+		}
+		if cur, err := p.v.State(ctx); err != nil || cur != vault.StateOpen {
+			a.say("ok: %s is not open; its GnuPG home is removed at the next gpg open or close", name)
+			return nil
+		}
+		home, what = vault.GPGHome(p.v.MountPoint()), name
 	}
 	tools := a.P.Tools()
-	err = closer.StopGPG(ctx, a.P.Runner(), tools.GPGConf, vault.GPGHome(p.v.MountPoint()))
+	err = closer.StopGPG(ctx, a.P.Runner(), tools.GPGConf, home)
 	e := journal.Entry{Event: journal.GPGClose, Place: name, Result: journal.ResultOK}
 	if err != nil {
 		e.Result, e.Detail = journal.ResultError, closer.GPGDetail(err)
@@ -303,8 +322,43 @@ func (a *App) GPGClose(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	a.say("ok: gpg-agent of %s stopped, GnuPG home removed", name)
+	a.say("ok: gpg-agent of %s stopped, GnuPG home removed", what)
 	return nil
+}
+
+// sessionGPGHome is the GnuPG home of keyer gpg open without a place.
+func sessionGPGHome(l config.Layout) string { return filepath.Join(l.Run, "gpg") }
+
+// sessionRecipientsPath is the recipients file of the session home: public
+// keys only, so it lives with keys.json.
+func sessionRecipientsPath(l config.Layout) string {
+	return filepath.Join(l.Config, "gpg-recipients.asc")
+}
+
+// sessionGPG checks that a GnuPG home outside the vaults keeps the key in
+// memory only and returns the home. gpg-agent writes the imported key to
+// private-keys-v1.d without a passphrase: the runtime directory must be on
+// tmpfs or ramfs, and its pages must not reach disk through unencrypted
+// swap or a hibernation image. Any doubt refuses: then only a GnuPG home
+// inside a vault is allowed.
+func (a *App) sessionGPG(ctx context.Context, l config.Layout) (string, error) {
+	mh, ok := a.P.(platform.MemoryHome)
+	if !ok {
+		return "", errors.New("keyer gpg open without a place is not supported on this platform: open a place and run keyer gpg open <place>")
+	}
+	if err := mh.MemoryBacked(l.Run); err != nil {
+		return "", fmt.Errorf("keyer gpg open without a place: %w; open a place and run keyer gpg open <place>", err)
+	}
+	au, ok := a.P.(platform.Auditor)
+	if !ok {
+		return "", errors.New("keyer gpg open without a place: swap and hibernation cannot be checked on this platform")
+	}
+	for _, f := range au.Audit(ctx) {
+		if f.Err != nil && (strings.HasPrefix(f.What, "swap") || f.What == "hibernation") {
+			return "", fmt.Errorf("keyer gpg open without a place: %s: %w", f.What, f.Err)
+		}
+	}
+	return sessionGPGHome(l), nil
 }
 
 // runGPG runs gpg. stdin goes through bytes.Reader, whose WriteTo writes

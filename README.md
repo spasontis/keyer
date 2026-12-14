@@ -77,7 +77,15 @@ the built-in default list covers Yubico FIDO devices only.
   derived secret key to a gpg-agent whose GnuPG home is inside the open
   place, and print that home for `GNUPGHOME`. Key removal and `keyer close`
   stop the agent and remove the home before the vault is unmounted.
-- `keyer gpg close <place>` — stop that agent without closing the place.
+- `keyer gpg open [--pin|--phrase] [--generation <n>]` (Linux) — the same
+  without a place: the GnuPG home is in the runtime directory
+  (`$XDG_RUNTIME_DIR/keyer/gpg`), the recipients file is
+  `~/.config/keyer/gpg-recipients.asc`. Refused unless the runtime directory
+  is on tmpfs or ramfs, swap is encrypted or in RAM and hibernation cannot
+  write an image. A new machine decrypts a repository with the key alone,
+  without creating a vault. Key removal and `keyer close all` stop the agent
+  and remove the home.
+- `keyer gpg close [<place>]` — stop that agent without closing the place.
 
 Exit codes: 0 success (for `open`: the vault is open), 1 error or refusal,
 2 invalid arguments.

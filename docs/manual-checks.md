@@ -262,6 +262,24 @@ the SSH agent is not cleared.
    key.
    Expected: refusal "the derived key … is not in …", no `gpg` directory.
 
+### 1.10. OpenPGP key without a place
+
+1. No place open, watcher running, the key inserted; the recipients from
+   §1.9 step 2 in `~/.config/keyer/gpg-recipients.asc`; then
+   `export GNUPGHOME=$(keyer gpg open)` (touch).
+   Expected: the path is `$XDG_RUNTIME_DIR/keyer/gpg`; `gpg
+   --list-secret-keys` shows the fingerprint of the inserted key; `findmnt
+   -T "$GNUPGHOME"` shows `tmpfs`.
+2. With that `GNUPGHOME`: `git clone gcrypt::<remote> <dir>` of a
+   repository encrypted to the recipients.
+   Expected: the clone decrypts.
+3. Remove the key.
+   Expected: `close-step` `gpg` for `session` with result `ok` in the
+   journal; the directory `$XDG_RUNTIME_DIR/keyer/gpg` does not exist; no
+   `gpg-agent --homedir …/keyer/gpg` process.
+4. With swap on an unencrypted file or partition: `keyer gpg open`.
+   Expected: refusal naming the swap device, no touch request.
+
 ## 2. macOS
 
 ### 2.1. Setup

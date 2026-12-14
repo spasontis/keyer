@@ -17,6 +17,7 @@ import (
 
 	"github.com/spasontis/keyer/internal/closer"
 	"github.com/spasontis/keyer/internal/openpgpkey"
+	"github.com/spasontis/keyer/internal/platform"
 	"github.com/spasontis/keyer/internal/vault"
 )
 
@@ -289,4 +290,113 @@ func TestGPGChildEnv(t *testing.T) {
 	if strings.Join(got, " ") != "PATH=/usr/bin LANG=C" {
 		t.Fatalf("%v", got)
 	}
+}
+
+// sessionPlatform adds the memory check and the audit that keyer gpg open
+// without a place requires.
+type sessionPlatform struct {
+	*fakePlatform
+	memErr error
+	audit  []platform.Finding
+}
+
+func (p sessionPlatform) MemoryBacked(string) error                { return p.memErr }
+func (p sessionPlatform) Audit(context.Context) []platform.Finding { return p.audit }
+
+// sessionEnv: watcher armed, key inserted, no place open, the fake gpg
+// wired in, the platform as sp.
+func sessionEnv(t *testing.T, sp *sessionPlatform) (*env, *fakeGPG) {
+	old := gpgSocketMax
+	gpgSocketMax = 4096
+	t.Cleanup(func() { gpgSocketMax = old })
+	e := newEnv(t)
+	e.setup()
+	sp.fakePlatform = e.p
+	e.a.P = *sp
+	e.startWatcher()
+	g := &fakeGPG{}
+	e.a.RunGPG = g.run
+	e.p.auth.insert("dev1")
+	return e, g
+}
+
+// gpg open without a place: the home is in the runtime directory, the
+// recipients come from the config directory, and key removal stops the
+// agent and removes the home with no place open.
+func TestGPGOpenSession(t *testing.T) {
+	e, g := sessionEnv(t, &sessionPlatform{audit: []platform.Finding{{What: "swap /dev/zram0", OK: "encrypted or in RAM"}}})
+	ctx := ctxT(t)
+	fpr := e.public(GPGOptions{})
+	e.must(os.WriteFile(sessionRecipientsPath(e.p.layout), e.out.Bytes(), 0o600))
+	e.out.Reset()
+	e.must(e.a.GPGOpen(ctx, "", GPGOptions{}))
+	home := sessionGPGHome(e.p.layout)
+	if got := strings.TrimSpace(e.out.String()); got != home {
+		t.Fatalf("printed %q, want %q", got, home)
+	}
+	if len(g.secrets) != 1 || g.secrets[0] != fpr || len(g.publics) != 1 {
+		t.Fatalf("secret keys %v, recipients %v", g.secrets, g.publics)
+	}
+	if fi, err := os.Stat(home); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("GnuPG home: %v", err)
+	}
+	e.p.pres.set(false)
+	eventually(t, "session home removed on key removal", func() bool {
+		_, err := os.Lstat(home)
+		return errors.Is(err, os.ErrNotExist)
+	})
+	if e.p.r.count("run "+fk("gpgconf")+" --homedir "+home+" --kill all") < 1 {
+		t.Fatalf("agent not stopped: %v", e.p.r.log)
+	}
+}
+
+// gpg close without a place removes the session home; keyer close all does
+// too.
+func TestGPGCloseSession(t *testing.T) {
+	e, _ := sessionEnv(t, &sessionPlatform{})
+	ctx := ctxT(t)
+	home := sessionGPGHome(e.p.layout)
+	e.must(e.a.GPGOpen(ctx, "", GPGOptions{}))
+	e.must(e.a.GPGClose(ctx, ""))
+	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("session home left after gpg close")
+	}
+	e.must(e.a.GPGOpen(ctx, "", GPGOptions{}))
+	e.must(e.a.Close(ctx, "all"))
+	if _, err := os.Lstat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("session home left after close all")
+	}
+}
+
+// Without a place, any doubt about the memory of the runtime directory
+// refuses before the key is queried: not RAM-backed, unencrypted swap,
+// hibernation, a platform without the checks.
+func TestGPGOpenSessionRefused(t *testing.T) {
+	cases := map[string]*sessionPlatform{
+		"disk":        {memErr: errors.New("not on tmpfs or ramfs")},
+		"swap":        {audit: []platform.Finding{{What: "swap /swapfile", Err: errors.New("device not encrypted")}}},
+		"hibernation": {audit: []platform.Finding{{What: "hibernation", Err: errors.New("available")}}},
+	}
+	for name, sp := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, g := sessionEnv(t, sp)
+			calls := e.p.auth.calls
+			if err := e.a.GPGOpen(ctxT(t), "", GPGOptions{}); err == nil {
+				t.Fatal("accepted")
+			}
+			if e.p.auth.calls != calls || len(g.calls) != 0 {
+				t.Fatal("key or gpg queried")
+			}
+			if _, err := os.Lstat(sessionGPGHome(e.p.layout)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("session home created")
+			}
+		})
+	}
+	t.Run("no checks", func(t *testing.T) {
+		e, _, _ := gpgEnv(t)
+		err := e.a.GPGOpen(ctxT(t), "", GPGOptions{})
+		if err == nil || !strings.Contains(err.Error(), "not supported on this platform") {
+			t.Fatalf("fake platform without the checks: %v", err)
+		}
+	})
 }

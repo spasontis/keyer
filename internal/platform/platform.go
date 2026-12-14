@@ -194,3 +194,14 @@ type Finding struct {
 type Auditor interface {
 	Audit(ctx context.Context) []Finding
 }
+
+// MemoryHome checks that a directory is held in memory only. It is the
+// optional platform part behind keyer gpg open without a place: the GnuPG
+// home then lives in the runtime directory, and gpg-agent writes the
+// derived key there without a passphrase. A platform without it refuses
+// that mode, and the key goes only into a GnuPG home inside a vault.
+type MemoryHome interface {
+	// MemoryBacked returns nil when dir is on a file system held in RAM
+	// (tmpfs, ramfs), an error otherwise or when it cannot be told.
+	MemoryBacked(dir string) error
+}

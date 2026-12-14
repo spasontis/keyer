@@ -226,6 +226,9 @@ func (a *App) closePlaces(ctx context.Context, l config.Layout, lerr error, targ
 		plan.AgentClear, plan.LockScreen = anyOpen, anyOpen
 	}
 	if mode != closePlace && lerr == nil {
+		// The GnuPG home outside the vaults (keyer gpg open without a
+		// place) is tied to the key, not to a place.
+		plan.GPGHomes = append(plan.GPGHomes, sessionGPGHome(l))
 		// Sockets of this machine close with everything even when no place
 		// is open. An unreadable machine.json leaves them open: not confirmed.
 		if m, err := config.LoadMachine(l.Machine()); err != nil {

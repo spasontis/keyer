@@ -801,7 +801,7 @@ the core interfaces and are selected by file name suffix.
 |---|---|---|---|---|
 | `cmd/keyer` | `main.go` — command parsing | — | — | — |
 | `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go`, `touch.go`, `askpass.go`, `sshwrap.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
-| `internal/platform` | `platform.go` — interface set, `Auditor` | `platform_linux.go`, `audit_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
+| `internal/platform` | `platform.go` — interface set, `Auditor`, `MemoryHome` | `platform_linux.go`, `audit_linux.go`, `memhome_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
 | `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
 | `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
 | `internal/vault` | `vault.go` (`Vault`, `State`, `.keyer-id` check), `vaulttest/fake.go` | `gocryptfs_linux.go`, `mount_linux.go` | `sparsebundle_darwin.go`, `mount_darwin.go` | `cppcryptfs_windows.go`, `mount_windows.go` |
@@ -1039,11 +1039,26 @@ model assumption does not hold.
      `gpg --list-secret-keys` must show the fingerprint.
   5. The home path to stdout, for `GNUPGHOME`.
   Any failure after step 1 stops the agent and removes the home.
+- `keyer gpg open [--pin|--phrase] [--generation <n>]` — without a place
+  (session home): the same gate, then the home is `<run>/gpg`
+  (`$XDG_RUNTIME_DIR/keyer/gpg` on Linux) and the recipients file is
+  `<config>/gpg-recipients.asc`. Before anything is derived, the run
+  directory must be on tmpfs or ramfs (`statfs`), and the audit of
+  `keyer check` (§12) must show no error for swap and hibernation: tmpfs
+  pages can reach disk only through those. Any doubt refuses, and then only a home inside a vault is
+  allowed. The platform part is optional (`platform.MemoryHome`): Linux
+  has it; macOS and Windows have no RAM-backed runtime directory and
+  refuse. Purpose: a new machine decrypts with the key alone, no vault and
+  no recovery phrase needed.
 - `keyer gpg close <place>` — stops the agent and removes the home; the place
   stays open.
 - Close sequence: step 4a (§6.1) for every open vault with a GnuPG home,
   including key removal and the watcher start. So the key is in an agent
-  only while the hardware key is inserted and the place is open.
+  only while the hardware key is inserted and the place is open. The
+  session home is stopped and removed after the groups and before the SSH
+  step, by every close except the close of one place (key removal, watcher
+  start, `keyer close all`); `keyer gpg close` without a place removes it
+  alone.
 
 ### 13.3. Why the agent home is inside the vault
 
@@ -1055,6 +1070,10 @@ encrypted at rest, goes away with the close step, and no file outside the
 vault holds it. The gpg-agent ephemeral key store (`--ephemeral`) would keep
 the key off disk entirely; its behavior with an import was not verified and
 is an open item.
+
+The session home (§13.2) keeps the same file on tmpfs instead: never on
+disk while swap is encrypted or in RAM, gone with the close step, and gone
+at the latest with the next boot after a crash.
 
 ### 13.4. Open items
 

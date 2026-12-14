@@ -47,6 +47,23 @@ func (c *Closer) closeGPG(vctx context.Context, rep *Report, v vault.Vault) {
 	}
 }
 
+// SessionGPG is the report and journal name of a GnuPG home outside the
+// vaults.
+const SessionGPG = "session"
+
+// closeGPGHome stops the agent of a GnuPG home outside the vaults and
+// removes the home. A missing home is nothing to record: no key was opened
+// since the last close. The home is on tmpfs, so no FUSE hang applies; the
+// step is still bounded by StepTimeout through gpgconf.
+func (c *Closer) closeGPGHome(base context.Context, rep *Report, home string) {
+	if _, err := os.Lstat(home); errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(base, c.StepTimeout)
+	defer cancel()
+	c.recordGPG(rep, SessionGPG, StopGPG(ctx, c.Runner, c.Tools.GPGConf, home))
+}
+
 // recordGPG keeps the full error in the report and on stderr, and writes
 // only GPGDetail to the journal: the journal lies outside the vault, and
 // gpg errors carry paths inside it and key IDs (design §7).

@@ -41,10 +41,11 @@ const usage = `keyer — key-bound session vaults
   keyer run <place>/<client> [args]          open the place if closed, then start the client
   keyer gpg public [--pin|--phrase] [--generation <n>]
                                              derived OpenPGP public key to stdout
-  keyer gpg open <place> [--pin|--phrase] [--generation <n>]
+  keyer gpg open [<place>] [--pin|--phrase] [--generation <n>]
                                              derived secret key to a gpg-agent inside the open
-                                             place; prints its GNUPGHOME
-  keyer gpg close <place>                    stop that gpg-agent and remove its GnuPG home
+                                             place, or without a place in the runtime directory
+                                             held in RAM (Linux); prints its GNUPGHOME
+  keyer gpg close [<place>]                  stop that gpg-agent and remove its GnuPG home
   keyer watch                                key removal watcher, max_open and idle_close timers
   keyer status                               vault and watcher state
   keyer requests [--json]                    touch requests for the request panel, a line per
@@ -285,16 +286,16 @@ func dispatchGPG(ctx context.Context, a *app.App, rest []string) error {
 		}
 		return a.GPGPublic(ctx, o)
 	case "open":
-		if len(pos) != 1 {
+		if len(pos) > 1 {
 			return errUsage
 		}
-		return a.GPGOpen(ctx, pos[0], o)
+		return a.GPGOpen(ctx, strings.Join(pos, ""), o)
 	case "close":
-		if len(pos) != 1 || o != (app.GPGOptions{}) {
+		if len(pos) > 1 || o != (app.GPGOptions{}) {
 			return errUsage
 		}
 		// Like close: not interrupted by a signal.
-		return a.GPGClose(context.WithoutCancel(ctx), pos[0])
+		return a.GPGClose(context.WithoutCancel(ctx), strings.Join(pos, ""))
 	}
 	return errUsage
 }
