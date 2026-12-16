@@ -76,19 +76,24 @@ func pickTarget(keys *config.KeyList, label string) target {
 }
 
 // requestResident writes the request to the journal with fsync and only then
-// queries the key, as requestHMAC does.
-func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, salt [32]byte, pin bool, accept func([]byte) bool) (fido.Discovered, error) {
+// queries the key, as requestHMAC does. A non-nil salt2 rides on the same
+// touch (gpg_with_open); the journal line says so.
+func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name string, auth fido.Authenticator, label string, salt [32]byte, salt2 *[32]byte, pin bool, accept func([]byte) bool) (fido.Discovered, error) {
 	if label == "" {
 		label = ResidentSlot
 	}
-	if err := j.Write(journal.Entry{Event: event, Place: name, Slot: label}); err != nil {
+	e := journal.Entry{Event: event, Place: name, Slot: label}
+	if salt2 != nil {
+		e.Detail = gpgWithOpenDetail
+	}
+	if err := j.Write(e); err != nil {
 		return fido.Discovered{}, fmt.Errorf("journal: %w; key not queried", err)
 	}
 	var d fido.Discovered
 	err := a.withCard(ctx, cardSubject(event, name, label), func() error {
 		return a.retryTouch(ctx, pin, func(tctx context.Context) error {
 			var err error
-			d, err = auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, PIN: pin, Accept: accept})
+			d, err = auth.Discover(tctx, fido.DiscoverRequest{RPID: keyslot.RPID, Salt: salt, Salt2: salt2, PIN: pin, Accept: accept})
 			return err
 		})
 	})
@@ -97,26 +102,39 @@ func (a *App) requestResident(ctx context.Context, j journal.Writer, event, name
 
 // unwrapResident opens M with the one touch that all resident slots share:
 // the salt is common, the user ID in the response picks the slot, and
-// AES-GCM confirms it.
-func (a *App) unwrapResident(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, auth fido.Authenticator, pin bool) (*secret.Buffer, *keyslot.Slot, error) {
+// AES-GCM confirms it. A non-nil gw adds its salt to the same touch and
+// receives the second output once M is unwrapped.
+func (a *App) unwrapResident(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, auth fido.Authenticator, pin bool, gw *gpgWith) (*secret.Buffer, *keyslot.Slot, error) {
 	rk := h.SlotsOf(keyslot.KindFIDO2RK)
 	if len(rk) == 0 {
 		return nil, nil, fido.ErrNoCredentials
 	}
 	enrolled := func(uid []byte) bool { _, ok := h.SlotByUserID(uid); return ok }
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, "", fido.PRFSalt(rk[0].PRFInput), pin, enrolled)
+	var salt2 *[32]byte
+	if gw != nil {
+		salt2 = &gw.salt
+	}
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, "", fido.PRFSalt(rk[0].PRFInput), salt2, pin, enrolled)
 	if errors.Is(err, fido.ErrNotAccepted) {
 		return nil, nil, errNotEnrolled
 	}
 	if err != nil {
+		if salt2 != nil && errors.Is(err, fido.ErrProtocol) {
+			err = fmt.Errorf("%w; the open asked for the OpenPGP key too: without %s in gpg_with_open of machine.json it sends one salt", err, name)
+		}
 		return nil, nil, err
 	}
-	defer d.HMAC.Destroy()
+	// A closure, not defer d.Destroy(): the second output may move to gw
+	// below, and a deferred method value would wipe it anyway.
+	defer func() { d.Destroy() }()
 	s, ok := h.SlotByUserID(d.UserID)
 	if !ok {
 		return nil, nil, errNotEnrolled
 	}
 	m, err := h.Unwrap(s.ID, d.HMAC)
+	if err == nil && gw != nil && d.HMAC2 != nil {
+		gw.out, gw.user, d.HMAC2 = d.HMAC2, d.UserID, nil
+	}
 	return m, s, err
 }
 
@@ -140,7 +158,7 @@ func (a *App) addResidentSlot(ctx context.Context, j journal.Writer, name string
 	} else {
 		a.say("Touch key")
 	}
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), t.pin, nil)
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), nil, t.pin, nil)
 	if errors.Is(err, fido.ErrNoCredentials) {
 		return nil, fmt.Errorf("%w: run keyer key add <label> with this key first", err)
 	}

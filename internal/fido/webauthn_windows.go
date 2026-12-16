@@ -202,7 +202,10 @@ func (w *WebAuthn) HMACSecret(ctx context.Context, req AssertRequest) (*secret.B
 	if len(req.CredID) == 0 || len(req.CredID) > maxCredID {
 		return nil, errors.New("invalid cred_id length")
 	}
-	buf, _, err := w.assert(ctx, req.RPID, req.CredID, req.Salt)
+	buf, buf2, _, err := w.assert(ctx, req.RPID, req.CredID, req.Salt, nil)
+	if buf2 != nil {
+		buf2.Destroy()
+	}
 	return buf, err
 }
 
@@ -214,36 +217,38 @@ func (w *WebAuthn) Discover(ctx context.Context, req DiscoverRequest) (Discovere
 	if err := validRPID(req.RPID); err != nil {
 		return Discovered{}, err
 	}
-	buf, uid, err := w.assert(ctx, req.RPID, nil, req.Salt)
+	buf, buf2, uid, err := w.assert(ctx, req.RPID, nil, req.Salt, req.Salt2)
 	if err != nil {
 		return Discovered{}, err
 	}
+	d := Discovered{UserID: uid, HMAC: buf, HMAC2: buf2}
 	if len(uid) == 0 || len(uid) > MaxUserID {
-		buf.Destroy()
+		d.Destroy()
 		return Discovered{}, fmt.Errorf("%w: user ID is empty or longer than %d bytes", ErrProtocol, MaxUserID)
 	}
 	if req.Accept != nil && !req.Accept(uid) {
-		buf.Destroy()
+		d.Destroy()
 		return Discovered{}, ErrNotAccepted
 	}
-	return Discovered{UserID: uid, HMAC: buf}, nil
+	return d, nil
 }
 
 // assert runs WebAuthNAuthenticatorGetAssertion. An empty credID means an
-// empty allow list (resident credential).
-func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, reqSalt [32]byte) (*secret.Buffer, []byte, error) {
+// empty allow list (resident credential). A non-nil reqSalt2 is sent as the
+// second salt and its output returned second.
+func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, reqSalt [32]byte, reqSalt2 *[32]byte) (*secret.Buffer, *secret.Buffer, []byte, error) {
 	for _, p := range []*windows.LazyProc{procWAGetAssertion, procWAFreeAssert, procWACancelID, procWACancel} {
 		if err := p.Find(); err != nil {
-			return nil, nil, fmt.Errorf("webauthn.dll: %w", err)
+			return nil, nil, nil, fmt.Errorf("webauthn.dll: %w", err)
 		}
 	}
 	if v, err := WebAuthnAPIVersion(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	} else if v < waAPIMin {
-		return nil, nil, fmt.Errorf("%w: webauthn.dll API version %d", ErrUnsupported, v)
+		return nil, nil, nil, fmt.Errorf("%w: webauthn.dll API version %d", ErrUnsupported, v)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -252,21 +257,21 @@ func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, re
 	if dl, ok := ctx.Deadline(); ok {
 		timeout = time.Until(dl)
 		if timeout <= 0 {
-			return nil, nil, ErrTimeout
+			return nil, nil, nil, ErrTimeout
 		}
 	}
 
 	challenge := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, challenge); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	cdj, err := ClientDataJSON(rpID, challenge)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	rpid, err := windows.UTF16PtrFromString(rpID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	hashAlg, _ := windows.UTF16PtrFromString("SHA-256")
 	credType, _ := windows.UTF16PtrFromString("public-key")
@@ -277,6 +282,11 @@ func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, re
 	salt := new([32]byte)
 	*salt = reqSalt
 	defer secret.Wipe(salt[:])
+	salt2 := new([32]byte)
+	if reqSalt2 != nil {
+		*salt2 = *reqSalt2
+	}
+	defer secret.Wipe(salt2[:])
 
 	cd := &waClientData{Version: waClientDataV1, CbJSON: uint32(len(cdj)), PbJSON: &cdj[0], HashAlg: hashAlg}
 	// An empty allow list lets the key choose its resident credential.
@@ -287,6 +297,9 @@ func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, re
 		creds = waCredentials{Count: 1, List: cred}
 	}
 	hs := &waHMACSalt{CbFirst: 32, PbFirst: &salt[0]}
+	if reqSalt2 != nil {
+		hs.CbSecond, hs.PbSecond = 32, &salt2[0]
+	}
 	sv := &waSaltValues{Global: hs}
 	cancelID := new(windows.GUID)
 	opts := &waGetAssertionOptions{
@@ -304,7 +317,7 @@ func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, re
 
 	var pin runtime.Pinner
 	defer pin.Unpin()
-	for _, p := range []any{cd, hs, sv, opts, cancelID, salt, &cdj[0], rpid, hashAlg, credType} {
+	for _, p := range []any{cd, hs, sv, opts, cancelID, salt, salt2, &cdj[0], rpid, hashAlg, credType} {
 		pin.Pin(p)
 	}
 	if cred != nil {
@@ -337,46 +350,60 @@ func (w *WebAuthn) assert(ctx context.Context, rpID string, reqCredID []byte, re
 	}
 	if uint32(hr) != 0 {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, nil, ErrTimeout
+			return nil, nil, nil, ErrTimeout
 		}
-		return nil, nil, HResultError(uint32(hr), errorName(hr))
+		return nil, nil, nil, HResultError(uint32(hr), errorName(hr))
 	}
-	buf, err := takeHMAC(out, credID)
+	buf, buf2, err := takeHMAC(out, credID, reqSalt2 != nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var uid []byte
 	if out.CbUserID != 0 && out.PbUserID != nil {
 		uid = append([]byte(nil), unsafe.Slice(out.PbUserID, out.CbUserID)...)
 	}
-	return buf, uid, nil
+	return buf, buf2, uid, nil
 }
 
-// takeHMAC copies the 32-byte output into a secret.Buffer and wipes the copy
-// in webauthn.dll memory before it is freed.
-func takeHMAC(a *waAssertion, credID []byte) (*secret.Buffer, error) {
+// takeHMAC copies the 32-byte output (and the second one when two salts
+// were sent) into secret.Buffers and wipes the copies in webauthn.dll memory
+// before they are freed.
+func takeHMAC(a *waAssertion, credID []byte, two bool) (*secret.Buffer, *secret.Buffer, error) {
 	if a == nil {
-		return nil, fmt.Errorf("%w: empty assertion", ErrProtocol)
+		return nil, nil, fmt.Errorf("%w: empty assertion", ErrProtocol)
 	}
 	if a.Version < waAssertionHMACVersion || a.HMACSecret == nil {
-		return nil, fmt.Errorf("%w: assertion has no hmac-secret (version %d)", ErrUnsupported, a.Version)
+		return nil, nil, fmt.Errorf("%w: assertion has no hmac-secret (version %d)", ErrUnsupported, a.Version)
 	}
 	if len(credID) > 0 && a.Credential.CbID != 0 && a.Credential.PbID != nil {
 		got := unsafe.Slice(a.Credential.PbID, a.Credential.CbID)
 		if string(got) != string(credID) {
-			return nil, fmt.Errorf("%w: key responded with another credential", ErrProtocol)
+			return nil, nil, fmt.Errorf("%w: key responded with another credential", ErrProtocol)
 		}
 	}
 	h := a.HMACSecret
 	if h.CbFirst != 32 || h.PbFirst == nil {
-		return nil, fmt.Errorf("%w: hmac-secret output length %d", ErrProtocol, h.CbFirst)
+		if h.CbSecond != 0 && h.PbSecond != nil {
+			secret.Wipe(unsafe.Slice(h.PbSecond, h.CbSecond))
+		}
+		return nil, nil, fmt.Errorf("%w: hmac-secret output length %d", ErrProtocol, h.CbFirst)
 	}
 	src := unsafe.Slice(h.PbFirst, 32)
 	buf := secret.New(32)
 	copy(buf.Bytes(), src)
 	secret.Wipe(src)
+	var buf2 *secret.Buffer
 	if h.CbSecond != 0 && h.PbSecond != nil {
-		secret.Wipe(unsafe.Slice(h.PbSecond, h.CbSecond))
+		src2 := unsafe.Slice(h.PbSecond, h.CbSecond)
+		if two && h.CbSecond == 32 {
+			buf2 = secret.New(32)
+			copy(buf2.Bytes(), src2)
+		}
+		secret.Wipe(src2)
 	}
-	return buf, nil
+	if two && buf2 == nil {
+		buf.Destroy()
+		return nil, nil, fmt.Errorf("%w: no second hmac-secret output", ErrProtocol)
+	}
+	return buf, buf2, nil
 }

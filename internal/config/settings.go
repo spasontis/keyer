@@ -518,12 +518,30 @@ type Machine struct {
 	// poll failing, keyer close all, watcher start), with or without open
 	// places: master connections opened by a touch must not outlive the key.
 	SSH SSH `json:"ssh,omitempty"`
+	// GPGWithOpen maps a place to the generation of the OpenPGP key that
+	// its open loads into the agent of the place with the same touch: the
+	// salt of that generation goes to the key next to the slot salt, so it
+	// is read before the touch, outside the vault. Only an open by a
+	// resident slot uses it.
+	GPGWithOpen map[string]int `json:"gpg_with_open,omitempty"`
 }
 
-// Validate checks the format and that the ControlPath directory is absolute.
+// MaxGPGGeneration mirrors openpgpkey.MaxGeneration.
+const MaxGPGGeneration = 9999
+
+// Validate checks the format, that the ControlPath directory is absolute,
+// and the places and generations of gpg_with_open.
 func (m *Machine) Validate() error {
 	if m.Format != SettingsFormat {
 		return bad("machine.json: format %d, expected %d", m.Format, SettingsFormat)
+	}
+	for p, g := range m.GPGWithOpen {
+		if err := ValidPlace(p); err != nil {
+			return bad("machine.json: gpg_with_open: %v", err)
+		}
+		if g < 1 || g > MaxGPGGeneration {
+			return bad("machine.json: gpg_with_open: %s: generation %d, expected 1-%d", p, g, MaxGPGGeneration)
+		}
 	}
 	if m.SSH.ControlDir != "" {
 		if err := absPath(m.SSH.ControlDir); err != nil {

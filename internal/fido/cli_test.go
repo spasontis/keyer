@@ -88,9 +88,15 @@ func TestFakeProgram(t *testing.T) {
 		if dev != "/dev/hidraw7" {
 			fail("FIDO_ERR_NO_CREDENTIALS")
 		}
+		// libfido2 takes one salt of 32 bytes or two as 64 and answers
+		// with an output of the same length.
 		salt, err := base64.StdEncoding.DecodeString(in[2])
-		if err != nil || len(salt) != 32 {
+		if err != nil || (len(salt) != 32 && len(salt) != 64) {
 			fail("FIDO_ERR_INVALID_ARGUMENT")
+		}
+		out := fakeOut(salt[:32])
+		if len(salt) == 64 {
+			out = append(out, fakeOut(salt[32:])...)
 		}
 		n := 1
 		if mode == "assert-rk-two" {
@@ -102,7 +108,7 @@ func TestFakeProgram(t *testing.T) {
 			fmt.Println("AAAA")
 			fmt.Println("AAAA")
 			fmt.Println(base64.StdEncoding.EncodeToString(fakeUserID(i)))
-			fmt.Println(base64.StdEncoding.EncodeToString(fakeOut(salt)))
+			fmt.Println(base64.StdEncoding.EncodeToString(out))
 		}
 	case "assert-rk-nouser":
 		fmt.Println(in[0])
@@ -408,6 +414,36 @@ func TestCLIDiscover(t *testing.T) {
 	}
 	if got := strings.Join(DiscoverArgs("/dev/x", true), " "); got != "-G -r -h -t up=true -v /dev/x" {
 		t.Fatalf("arguments with PIN: %s", got)
+	}
+}
+
+// Two salts in one assertion: a 64-byte salt goes to the tool, the
+// 64-byte output is split into the two outputs. A 32-byte answer to two
+// salts is a protocol error.
+func TestCLIDiscoverTwoSalts(t *testing.T) {
+	c, _ := newFakeCLI(t, "assert-rk", "token")
+	salt := PRFSalt([]byte("resident input"))
+	salt2 := PRFSalt([]byte("second input"))
+	got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", Salt: salt, Salt2: &salt2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Destroy()
+	if !hmac.Equal(got.HMAC.Bytes(), fakeOut(salt[:])) || got.HMAC2 == nil || !hmac.Equal(got.HMAC2.Bytes(), fakeOut(salt2[:])) {
+		t.Fatal("output mismatch")
+	}
+	one, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", Salt: salt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Destroy()
+	if one.HMAC2 != nil || !hmac.Equal(one.HMAC.Bytes(), got.HMAC.Bytes()) {
+		t.Fatal("one salt: the first output must not depend on the second salt")
+	}
+	line := []byte(base64.StdEncoding.EncodeToString(fakeOut(salt[:])))
+	lines := [][]byte{[]byte("cdh"), []byte("keyer:"), []byte("AAAA"), []byte("AAAA"), []byte(base64.StdEncoding.EncodeToString(fakeUserID(0))), line}
+	if _, err := parseDiscover(lines, "keyer:", true); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("32-byte output for two salts: %v", err)
 	}
 }
 

@@ -93,7 +93,7 @@ func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GP
 		prompt = "OpenPGP key"
 	}
 	done := a.promptTouch(ctx, prompt)
-	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), o.PIN, nil)
+	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), nil, o.PIN, nil)
 	done(err)
 	err = pinHint(err, o.PIN, "keyer gpg ...")
 	if err != nil {
@@ -160,9 +160,8 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Result: journal.ResultError, Detail: closer.GPGDetail(e)})
 		return e
 	}
-	tools := a.P.Tools()
-	if !filepath.IsAbs(tools.GPG) || !filepath.IsAbs(tools.GPGConf) {
-		return fail(errors.New("gpg and gpgconf not found"))
+	if err := a.gpgTools(); err != nil {
+		return fail(err)
 	}
 	// The same gate as open: without an armed watcher nothing would stop the
 	// agent when the key is removed.
@@ -199,27 +198,18 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		}
 		home, rpath = vault.GPGHome(mnt), vault.GPGRecipientsPath(mnt)
 	}
-	if n := len(home) + len(gpgLongSocket); n >= gpgSocketMax {
-		return fail(fmt.Errorf("GnuPG home %s: agent socket path %d bytes, limit %d", home, n, gpgSocketMax-1))
+	if err := gpgSocketFits(home); err != nil {
+		return fail(err)
 	}
 	// A home left by an earlier gpg open, or by a process killed before its
-	// close, is replaced: its agent may hold another generation.
-	if err := closer.StopGPG(ctx, a.P.Runner(), tools.GPGConf, home); err != nil {
-		return fail(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(home), 0o700); err != nil {
-		return fail(err)
-	}
-	if err := os.Mkdir(home, 0o700); err != nil {
+	// close, is replaced before the touch: its agent may hold another
+	// generation, and a failed touch leaves no agent.
+	if err := a.prepareGPGHome(ctx, home); err != nil {
 		return fail(err)
 	}
 	defer func() {
 		if err != nil {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gpgTimeout)
-			if serr := closer.StopGPG(sctx, a.P.Runner(), tools.GPGConf, home); serr != nil {
-				a.say("error: GnuPG home of %s not removed: %v", what, serr)
-			}
-			cancel()
+			a.removeGPGHome(ctx, what, home)
 		}
 	}()
 
@@ -228,10 +218,65 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		return fail(err)
 	}
 	defer k.Destroy()
+	fpr, err := a.importGPG(ctx, what, rpath, home, k)
+	if err != nil {
+		return fail(err)
+	}
+	if err := j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Cred: tag, Result: journal.ResultOK}); err != nil {
+		return fmt.Errorf("journal: %w", err)
+	}
+	fmt.Fprintln(a.Out, home)
+	a.say("ok: OpenPGP key %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, what)
+	return nil
+}
+
+// gpgTools checks that gpg and gpgconf were found.
+func (a *App) gpgTools() error {
+	tools := a.P.Tools()
+	if !filepath.IsAbs(tools.GPG) || !filepath.IsAbs(tools.GPGConf) {
+		return errors.New("gpg and gpgconf not found")
+	}
+	return nil
+}
+
+// gpgSocketFits checks that the agent socket of home fits sun_path.
+func gpgSocketFits(home string) error {
+	if n := len(home) + len(gpgLongSocket); n >= gpgSocketMax {
+		return fmt.Errorf("GnuPG home %s: agent socket path %d bytes, limit %d", home, n, gpgSocketMax-1)
+	}
+	return nil
+}
+
+// prepareGPGHome stops the agent of an earlier home and creates the home
+// afresh, mode 0700.
+func (a *App) prepareGPGHome(ctx context.Context, home string) error {
+	if err := closer.StopGPG(ctx, a.P.Runner(), a.P.Tools().GPGConf, home); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(home), 0o700); err != nil {
+		return err
+	}
+	return os.Mkdir(home, 0o700)
+}
+
+// removeGPGHome stops the agent of home and removes the home after a
+// failure; ctx may already be canceled. what names the owner in messages.
+func (a *App) removeGPGHome(ctx context.Context, what, home string) {
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gpgTimeout)
+	defer cancel()
+	if err := closer.StopGPG(sctx, a.P.Runner(), a.P.Tools().GPGConf, home); err != nil {
+		a.say("error: GnuPG home of %s not removed: %v", what, err)
+	}
+}
+
+// importGPG imports the recipients file rpath and the derived secret key k
+// into the prepared home and checks that gpg lists the key. Returns the
+// fingerprint. what names the place or the session in messages.
+func (a *App) importGPG(ctx context.Context, what, rpath, home string, k *openpgpkey.Key) (string, error) {
 	fpr := k.Fingerprint()
 
 	gpg := func(stdin []byte, args ...string) ([]byte, error) {
-		argv := append([]string{tools.GPG, "--homedir", home, "--batch", "--no-tty", "--pinentry-mode", "error"}, args...)
+		argv := append([]string{a.P.Tools().GPG, "--homedir", home, "--batch", "--no-tty", "--pinentry-mode", "error"}, args...)
 		gctx, cancel := context.WithTimeout(ctx, gpgTimeout)
 		defer cancel()
 		return a.runGPG(gctx, argv, stdin)
@@ -241,11 +286,11 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 	case errors.Is(rerr, os.ErrNotExist):
 		a.say("WARNING: %s: no recipients file %s; only the derived key is imported", what, rpath)
 	case rerr != nil:
-		return fail(fmt.Errorf("recipients file: %w", rerr))
+		return "", fmt.Errorf("recipients file: %w", rerr)
 	default:
 		fprs, err := openpgpkey.Fingerprints(bytes.NewReader(rdata))
 		if err != nil {
-			return fail(fmt.Errorf("recipients file: %w", err))
+			return "", fmt.Errorf("recipients file: %w", err)
 		}
 		found := false
 		for _, f := range fprs {
@@ -255,16 +300,16 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		// set that excludes this key, or come from the wrong generation or
 		// phrase: refused before gpg sees it.
 		if !found {
-			return fail(fmt.Errorf("the derived key %s is not in %s: another key, generation or phrase", fpr, rpath))
+			return "", fmt.Errorf("the derived key %s is not in %s: another key, generation or phrase", fpr, rpath)
 		}
 		if _, err := gpg(rdata, "--import"); err != nil {
-			return fail(fmt.Errorf("recipients import: %w", err))
+			return "", fmt.Errorf("recipients import: %w", err)
 		}
 	}
 
 	buf, err := secret.NewLocked(gpgSecretMax)
 	if err != nil {
-		return fail(err)
+		return "", err
 	}
 	w := &lockedWriter{b: buf.Bytes()}
 	werr := k.WriteSecret(w)
@@ -273,18 +318,93 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 	}
 	buf.Destroy()
 	if werr != nil {
-		return fail(fmt.Errorf("secret key import: %w", werr))
+		return "", fmt.Errorf("secret key import: %w", werr)
 	}
 	out, err := gpg(nil, "--with-colons", "--fingerprint", "--list-secret-keys", fpr)
 	if err != nil || !bytes.Contains(out, []byte("fpr:::::::::"+fpr+":")) {
-		return fail(fmt.Errorf("gpg does not list secret key %s: %v", fpr, err))
+		return "", fmt.Errorf("gpg does not list secret key %s: %v", fpr, err)
 	}
-	if err := j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Cred: tag, Result: journal.ResultOK}); err != nil {
-		return fmt.Errorf("journal: %w", err)
+	return fpr, nil
+}
+
+// gpgWithOpenDetail marks the journal lines of an open whose touch also
+// gave the OpenPGP key.
+const gpgWithOpenDetail = "with-openpgp"
+
+// gpgWith is the OpenPGP key request that rides on the touch of an open
+// (machine.json gpg_with_open): its salt goes to the key next to the slot
+// salt, the second output comes back in out.
+type gpgWith struct {
+	gen  int
+	salt [32]byte
+	out  *secret.Buffer
+	user []byte
+}
+
+func (g *gpgWith) destroy() {
+	if g != nil && g.out != nil {
+		g.out.Destroy()
+		g.out = nil
 	}
-	fmt.Fprintln(a.Out, home)
-	a.say("ok: OpenPGP key %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, what)
-	return nil
+}
+
+// gpgWithOpen returns the OpenPGP request for an open of the place, or nil
+// when machine.json does not name the place. An unreadable machine.json is
+// a WARNING: the open goes on with one salt, gpg open still works.
+func (a *App) gpgWithOpen(l config.Layout, name string) *gpgWith {
+	m, err := config.LoadMachine(l.Machine())
+	if err != nil {
+		a.say("WARNING: %v; the OpenPGP key is not loaded with this open", err)
+		return nil
+	}
+	gen := m.GPGWithOpen[name]
+	if gen == 0 {
+		return nil
+	}
+	in, err := openpgpkey.PRFInput(gen)
+	if err != nil {
+		a.say("WARNING: gpg_with_open: %v; the OpenPGP key is not loaded with this open", err)
+		return nil
+	}
+	return &gpgWith{gen: gen, salt: fido.PRFSalt(in)}
+}
+
+// gpgAfterOpen loads the OpenPGP key from the second output of the open
+// touch into the agent of the place, as gpg open does. The place stays open
+// whatever happens here: a failure is a WARNING and a journal line, no
+// agent is left, and keyer gpg open asks the key again.
+func (a *App) gpgAfterOpen(ctx context.Context, j journal.Writer, name, mnt string, gw *gpgWith) {
+	fpr, err := func() (fpr string, err error) {
+		if err := a.gpgTools(); err != nil {
+			return "", err
+		}
+		home := vault.GPGHome(mnt)
+		if err := gpgSocketFits(home); err != nil {
+			return "", err
+		}
+		k, err := openpgpkey.Derive(openpgpkey.FromKey, gw.out, gw.gen)
+		gw.destroy()
+		if err != nil {
+			return "", err
+		}
+		defer k.Destroy()
+		if err := a.prepareGPGHome(ctx, home); err != nil {
+			return "", err
+		}
+		defer func() {
+			if err != nil {
+				a.removeGPGHome(ctx, name, home)
+			}
+		}()
+		return a.importGPG(ctx, name, vault.GPGRecipientsPath(mnt), home, k)
+	}()
+	if err != nil {
+		_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Result: journal.ResultError, Detail: closer.GPGDetail(err)})
+		a.say("WARNING: %s: OpenPGP key not loaded with the open: %v; keyer gpg open %s asks the key again", name, err, name)
+		return
+	}
+	_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Cred: userTag(gw.user), Result: journal.ResultOK, Detail: gpgWithOpenDetail})
+	a.say("ok: OpenPGP key %s in the gpg-agent of %s, same touch", fpr, name)
 }
 
 // GPGClose implements keyer gpg close [<place>]: stops the agent of the

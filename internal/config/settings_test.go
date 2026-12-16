@@ -332,10 +332,17 @@ func TestParseMachine(t *testing.T) {
 		`{"format":1,"ssh":{"control_dir":"cm"}}`,
 		`{"format":1,"ssh":{"control_dir":"/x/../cm"}}`,
 		`{"format":1,"other":1}`,
+		`{"format":1,"gpg_with_open":{"work":0}}`,
+		`{"format":1,"gpg_with_open":{"work":10000}}`,
+		`{"format":1,"gpg_with_open":{"all":1}}`,
+		`{"format":1,"gpg_with_open":{"a/b":1}}`,
 	} {
 		if _, err := ParseMachine([]byte(bad)); err == nil {
 			t.Fatalf("accepted %s", bad)
 		}
+	}
+	if m, err := ParseMachine([]byte(`{"format":1,"gpg_with_open":{"work":1}}`)); err != nil || m.GPGWithOpen["work"] != 1 {
+		t.Fatalf("gpg_with_open: %v %v", m, err)
 	}
 	m, err := LoadMachine(t.TempDir() + "/machine.json")
 	if err != nil || m.SSH.ControlDir != "" {

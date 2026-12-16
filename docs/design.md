@@ -461,7 +461,10 @@ Unencrypted on the machine, besides `keyer.json`:
 - `keys.json` (optional) — key labels, `cred_id` or `user_id`, the device
   list (USB IDs);
 - `machine.json` (optional) — settings of this machine that must work with
-  no place open: `{"format": 1, "ssh": {"control_dir": "<absolute path>"}}`.
+  no place open: `{"format": 1, "ssh": {"control_dir": "<absolute path>"},
+  "gpg_with_open": {"<place>": <generation>}}`. `gpg_with_open` is read
+  before the touch (§13.2): the salt goes to the key before the vault is
+  mounted, so it cannot live in the settings inside the vault.
   The sockets in that directory close with every close of everything (key
   removed, poll failing, `keyer close all`, watcher start), whether or not a
   place is open; a place close does not touch them. An unreadable or invalid
@@ -710,7 +713,8 @@ of any place in the plan the screen is locked once before the first group.
   key has answered), first 8 characters of SHA-256 of the credential ID or,
   for a resident credential, of the user ID, pid, result, `prev` — SHA-256 of
   the previous line. The `key add` probe is a `check-request`. OpenPGP
-  fingerprints are not recorded.
+  fingerprints are not recorded. An `open-request` whose touch also asks
+  for the OpenPGP key (`gpg_with_open`, §13.2) has `detail: with-openpgp`.
 - Every touch request the panel shows is a `touch-ask` line written by the
   watcher: request number, subject (place or SSH host), source (`agent`,
   `terminal` or `process` with the directory name), state (`pending`,
@@ -876,6 +880,10 @@ SSH agent or the screen session. Test constructors refuse paths outside
     the volume must be bound to this `cipher\` (the supervised cppcryptfs
     instance lists its mounts) the way Linux checks the mount source and
     macOS the image path and encryption (§3.4).
+11. Two salts in one assertion (`gpg_with_open`, §13.2): `fido2-assert -G -r
+    -h` takes a 64-byte salt and prints a 64-byte output whose first half
+    equals the output for the first salt alone; webauthn.dll fills
+    `pbSecond`. `docs/manual-checks.md` §2.6 step 3.
 
 ## 12. Security
 
@@ -965,7 +973,12 @@ model assumption does not hold.
   `<mnt>/.keyer/gpg/private-keys-v1.d` has no passphrase. It is encrypted at
   rest with the vault, removed by the close sequence, and replaced at the
   next `gpg open`; after a crash it stays inside the closed vault until then.
-  `go-crypto` keeps key material on the heap (§8).
+  `go-crypto` keeps key material on the heap (§8). With `gpg_with_open` the
+  key is in the agent for the whole time the place is open, not from a
+  separate `gpg open`; `machine.json` is writable by any process of the
+  user, so such a process can turn this on for the next open. It gains no
+  key it could not already use: the agent socket and the clone it decrypts
+  are inside the same open vault.
 - The derived keys depend on fixed parameters and on the serialization of
   `go-crypto`: a change of any parameter changes every key at once, the
   phrase key included, and data encrypted to the old keys can no longer be
@@ -1052,6 +1065,20 @@ model assumption does not hold.
   no recovery phrase needed.
 - `keyer gpg close <place>` — stops the agent and removes the home; the place
   stays open.
+- `gpg_with_open` in `machine.json` (`{"work": 1}`: place and generation) —
+  `keyer open` of that place by a resident slot sends the OpenPGP salt of
+  the generation as the second hmac-secret salt of the same assertion
+  (CTAP 2.0 takes one or two; libfido2 a 32- or 64-byte salt, webauthn.dll
+  `pbSecond`). One touch, one panel card. The `open-request` line carries
+  `detail: with-openpgp`. After the mount, the watcher registration and
+  `open-ok`, steps 1, 3 and 4 of `gpg open` run with the second output;
+  `gpg-open` is journaled with the same detail. Any failure there is a
+  WARNING and a `gpg-open` error: the place stays open, no agent is left,
+  and `keyer gpg open` asks the key again. A place already open
+  (`--if-closed`), an open by the phrase or by a credential ID slot sends
+  one salt. A malformed `machine.json` is a WARNING, the open sends one
+  salt. Reason: the OpenPGP key was asked within two minutes after 12 of
+  12 opens in two weeks of use, a second touch each time.
 - Close sequence: step 4a (§6.1) for every open vault with a GnuPG home,
   including key removal and the watcher start. So the key is in an agent
   only while the hardware key is inserted and the place is open. The

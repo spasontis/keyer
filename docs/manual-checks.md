@@ -452,6 +452,16 @@ the SSH agent is not cleared.
    `gcrypt::` remote whose `gcrypt.participants` are the three fingerprints,
    then clone it on Linux with the phrase key (`keyer gpg open … --phrase`).
    Expected: the clone decrypts; `git log` matches.
+3. `gpg_with_open`: `keyer close work`, add `"gpg_with_open": {"work": 1}`
+   to `~/Library/Application Support/keyer/machine.json`, `keyer open work`.
+   Expected: one card and one touch; `ok: OpenPGP key … same touch` with
+   the fingerprint `keyer gpg public` prints; `ls …/work/mnt/.keyer/gpg`
+   has `S.gpg-agent`; the journal has `open-request` with `detail:
+   with-openpgp`, `open-ok`, then `gpg-open` `ok` with the same detail; a
+   `git fetch` of the gcrypt repository shows no card. Remove the key:
+   `close-step` `gpg` before `vault`. With `"work": 2` (not in the
+   recipients file): the place opens, a WARNING names `keyer gpg open
+   work`, no `gpg` directory.
 
 ## 3. Windows
 

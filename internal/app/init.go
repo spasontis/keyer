@@ -221,7 +221,7 @@ func (a *App) KeyAdd(ctx context.Context, label string, pin bool) error {
 	}
 	a.say("Touch key: checking that it holds no Keyer credential yet")
 	// The probe is journaled as a check: it reads, it writes nothing to the key.
-	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, label, fido.PRFSalt(ProbeInput), pin, nil)
+	d, err := a.requestResident(ctx, j, journal.CheckRequest, "", auth, label, fido.PRFSalt(ProbeInput), nil, pin, nil)
 	switch {
 	case err == nil:
 		d.HMAC.Destroy()

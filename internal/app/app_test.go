@@ -122,10 +122,17 @@ func (f *fakeAuth) discover(req fido.DiscoverRequest) (fido.Discovered, error) {
 		if req.Accept != nil && !req.Accept(uids[0]) {
 			continue
 		}
-		m := hmac.New(sha256.New, []byte("device "+dev))
-		m.Write(uids[0])
-		m.Write(req.Salt[:])
-		return fido.Discovered{UserID: append([]byte(nil), uids[0]...), HMAC: secret.Take(m.Sum(nil)), Device: fido.Device{Path: dev}}, nil
+		out := func(salt []byte) *secret.Buffer {
+			m := hmac.New(sha256.New, []byte("device "+dev))
+			m.Write(uids[0])
+			m.Write(salt)
+			return secret.Take(m.Sum(nil))
+		}
+		d := fido.Discovered{UserID: append([]byte(nil), uids[0]...), HMAC: out(req.Salt[:]), Device: fido.Device{Path: dev}}
+		if req.Salt2 != nil {
+			d.HMAC2 = out(req.Salt2[:])
+		}
+		return d, nil
 	}
 	if req.Accept != nil {
 		for _, dev := range devs {

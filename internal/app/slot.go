@@ -22,7 +22,7 @@ func (a *App) unlockMaster(ctx context.Context, j journal.Writer, name string, h
 	if phrase {
 		m, _, err = a.unwrapPhrase(j, name, h)
 	} else {
-		m, _, err = a.unwrapFIDO(ctx, j, name, h, false)
+		m, _, err = a.unwrapFIDO(ctx, j, name, h, false, nil)
 	}
 	return m, err
 }

@@ -40,11 +40,14 @@ func TestTakeHMAC(t *testing.T) {
 	id := []byte{1, 2, 3}
 	a := &waAssertion{Version: 3, HMACSecret: &waHMACSalt{CbFirst: 32, PbFirst: &out[0]}}
 	a.Credential.CbID, a.Credential.PbID = 3, &id[0]
-	buf, err := takeHMAC(a, id)
+	buf, buf2, err := takeHMAC(a, id, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer buf.Destroy()
+	if buf2 != nil {
+		t.Fatal("second output without a second salt")
+	}
 	if buf.Len() != 32 || buf.Bytes()[0] != 1 || buf.Bytes()[31] != 32 {
 		t.Fatal("output copied incorrectly")
 	}
@@ -54,18 +57,46 @@ func TestTakeHMAC(t *testing.T) {
 		}
 	}
 
-	if _, err := takeHMAC(&waAssertion{Version: 2}, id); !errors.Is(err, ErrUnsupported) {
+	if _, _, err := takeHMAC(&waAssertion{Version: 2}, id, false); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("old response version: %v", err)
 	}
 	other := []byte{9}
 	b := &waAssertion{Version: 3, HMACSecret: &waHMACSalt{CbFirst: 32, PbFirst: &out[0]}}
 	b.Credential.CbID, b.Credential.PbID = 1, &other[0]
-	if _, err := takeHMAC(b, id); !errors.Is(err, ErrProtocol) {
+	if _, _, err := takeHMAC(b, id, false); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("foreign credential: %v", err)
 	}
 	short := &waAssertion{Version: 3, HMACSecret: &waHMACSalt{CbFirst: 16, PbFirst: &out[0]}}
-	if _, err := takeHMAC(short, id); !errors.Is(err, ErrProtocol) {
+	if _, _, err := takeHMAC(short, id, false); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("short output: %v", err)
+	}
+}
+
+// Two salts: both outputs copied, both wiped in response memory; a
+// response without the second output is refused.
+func TestTakeHMACTwoSalts(t *testing.T) {
+	out := make([]byte, 64)
+	for i := range out {
+		out[i] = byte(i + 1)
+	}
+	a := &waAssertion{Version: 3, HMACSecret: &waHMACSalt{CbFirst: 32, PbFirst: &out[0], CbSecond: 32, PbSecond: &out[32]}}
+	buf, buf2, err := takeHMAC(a, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Destroy()
+	defer buf2.Destroy()
+	if buf.Bytes()[0] != 1 || buf2.Bytes()[0] != 33 || buf2.Bytes()[31] != 64 {
+		t.Fatal("outputs copied incorrectly")
+	}
+	for _, b := range out {
+		if b != 0 {
+			t.Fatal("output copy in response memory not wiped")
+		}
+	}
+	one := make([]byte, 32)
+	if _, _, err := takeHMAC(&waAssertion{Version: 3, HMACSecret: &waHMACSalt{CbFirst: 32, PbFirst: &one[0]}}, nil, true); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("missing second output: %v", err)
 	}
 }
 

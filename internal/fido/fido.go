@@ -66,6 +66,10 @@ type DiscoverRequest struct {
 	RPID string
 	// Salt is already in PRF form (PRFSalt).
 	Salt [32]byte
+	// Salt2, when set, is a second salt in PRF form sent in the same
+	// assertion (hmac-secret takes one or two salts, CTAP 2.0): one touch
+	// gives both outputs. Discovered.HMAC2 carries the second.
+	Salt2 *[32]byte
 	// PIN is the fallback path, as in AssertRequest.
 	PIN bool
 	// Accept, when set, picks the answer: a key whose user ID it rejects is
@@ -83,8 +87,20 @@ type Discovered struct {
 	UserID []byte
 	// HMAC is the 32-byte hmac-secret output.
 	HMAC *secret.Buffer
+	// HMAC2 is the 32-byte output for DiscoverRequest.Salt2; nil without it.
+	HMAC2 *secret.Buffer
 	// Device is the key that answered.
 	Device Device
+}
+
+// Destroy wipes both outputs.
+func (d Discovered) Destroy() {
+	if d.HMAC != nil {
+		d.HMAC.Destroy()
+	}
+	if d.HMAC2 != nil {
+		d.HMAC2.Destroy()
+	}
 }
 
 // MaxUserID is the CTAP2 limit of user.id.

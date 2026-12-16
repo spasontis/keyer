@@ -14,6 +14,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 
+	kconfig "github.com/spasontis/keyer/internal/config"
 	"github.com/spasontis/keyer/internal/keyslot"
 	"github.com/spasontis/keyer/internal/secret"
 )
@@ -304,5 +305,13 @@ func TestFingerprintsFile(t *testing.T) {
 	}
 	if _, err := Fingerprints(strings.NewReader("")); err == nil {
 		t.Fatal("empty file accepted")
+	}
+}
+
+// machine.json validates gpg_with_open against a copy of the limit:
+// config cannot import this package.
+func TestMaxGenerationMirrored(t *testing.T) {
+	if kconfig.MaxGPGGeneration != MaxGeneration {
+		t.Fatalf("kconfig.MaxGPGGeneration %d, MaxGeneration %d", kconfig.MaxGPGGeneration, MaxGeneration)
 	}
 }

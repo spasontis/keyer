@@ -349,7 +349,7 @@ func (c *CLI) Discover(ctx context.Context, req DiscoverRequest) (Discovered, er
 	for _, d := range devs {
 		out, err := c.discoverOne(ctx, d, req)
 		if err == nil && req.Accept != nil && !req.Accept(out.UserID) {
-			out.HMAC.Destroy()
+			out.Destroy()
 			err = ErrNotAccepted
 		}
 		if err == nil {
@@ -380,12 +380,20 @@ func (c *CLI) discoverOne(ctx context.Context, d Device, req DiscoverRequest) (D
 	w = appendB64(w, cdh[:])
 	w = append(w, req.RPID...)
 	w = append(w, '\n')
-	w = appendB64(w, req.Salt[:])
+	// Two salts go as one 64-byte blob: libfido2 takes a salt of 32 or 64
+	// bytes and returns an output of the same length.
+	var salts [64]byte
+	defer secret.Wipe(salts[:])
+	n := copy(salts[:], req.Salt[:])
+	if req.Salt2 != nil {
+		n += copy(salts[32:], req.Salt2[:])
+	}
+	w = appendB64(w, salts[:n])
 
 	var res Discovered
 	err = c.run(ctx, c.AssertPath, DiscoverArgs(d.Path, req.PIN), w, func(lines [][]byte) error {
 		var perr error
-		res, perr = parseDiscover(lines, req.RPID)
+		res, perr = parseDiscover(lines, req.RPID, req.Salt2 != nil)
 		return perr
 	})
 	secret.Wipe(w)
@@ -398,8 +406,8 @@ func (c *CLI) discoverOne(ctx context.Context, d Device, req DiscoverRequest) (D
 
 // parseDiscover parses fido2-assert -r -h output. More than one assertion
 // is refused, not resolved: which credential answers would depend on the
-// order the key keeps them in.
-func parseDiscover(lines [][]byte, rpid string) (Discovered, error) {
+// order the key keeps them in. two expects the 64-byte output of two salts.
+func parseDiscover(lines [][]byte, rpid string, two bool) (Discovered, error) {
 	if len(lines) == 0 || len(lines)%discoverLines != 0 {
 		return Discovered{}, fmt.Errorf("%w: %d lines, expected %d per assertion", ErrProtocol, len(lines), discoverLines)
 	}
@@ -413,16 +421,24 @@ func parseDiscover(lines [][]byte, rpid string) (Discovered, error) {
 	if err != nil || len(uid) == 0 || len(uid) > MaxUserID {
 		return Discovered{}, fmt.Errorf("%w: user ID is empty or longer than %d bytes", ErrProtocol, MaxUserID)
 	}
+	want := 32
+	if two {
+		want = 64
+	}
 	buf := secret.New(base64.StdEncoding.DecodedLen(len(lines[5])))
 	n, err := base64.StdEncoding.Decode(buf.Bytes(), lines[5])
-	if err != nil || n != 32 {
+	if err != nil || n != want {
 		buf.Destroy()
-		return Discovered{}, fmt.Errorf("%w: hmac-secret is not 32 bytes", ErrProtocol)
+		return Discovered{}, fmt.Errorf("%w: hmac-secret is not %d bytes", ErrProtocol, want)
 	}
-	out := secret.New(32)
-	copy(out.Bytes(), buf.Bytes()[:32])
+	out := Discovered{UserID: uid, HMAC: secret.New(32)}
+	copy(out.HMAC.Bytes(), buf.Bytes()[:32])
+	if two {
+		out.HMAC2 = secret.New(32)
+		copy(out.HMAC2.Bytes(), buf.Bytes()[32:64])
+	}
 	buf.Destroy()
-	return Discovered{UserID: uid, HMAC: out}, nil
+	return out, nil
 }
 
 func appendB64(dst, src []byte) []byte {

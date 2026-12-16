@@ -87,6 +87,11 @@ the built-in default list covers Yubico FIDO devices only.
   and remove the home.
 - `keyer gpg close [<place>]` — stop that agent without closing the place.
 
+`machine.json` may name places whose open also loads the OpenPGP key with
+the same touch: `{"format": 1, "gpg_with_open": {"work": 1}}` (place and
+generation). Only an open by a resident slot does it; a failure leaves the
+place open and `keyer gpg open` works as before (`docs/design.md` §13.2).
+
 Exit codes: 0 success (for `open`: the vault is open), 1 error or refusal,
 2 invalid arguments.
 

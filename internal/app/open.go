@@ -102,10 +102,13 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 
 	var m *secret.Buffer
 	var slot *keyslot.Slot
+	var gw *gpgWith
+	defer func() { gw.destroy() }()
 	if o.Phrase {
 		m, slot, err = a.unwrapPhrase(j, name, h)
 	} else {
-		m, slot, err = a.unwrapFIDO(ctx, j, name, h, o.PIN)
+		gw = a.gpgWithOpen(l, name)
+		m, slot, err = a.unwrapFIDO(ctx, j, name, h, o.PIN, gw)
 		err = pinHint(err, o.PIN, "keyer open "+name)
 	}
 	label := ""
@@ -141,6 +144,9 @@ func (a *App) Open(ctx context.Context, name string, o OpenOptions) (err error) 
 		return fmt.Errorf("journal: %w; vault closed", err)
 	}
 	a.say("ok: %s opened (%s)", name, label)
+	if gw != nil && gw.out != nil {
+		a.gpgAfterOpen(ctx, j, name, p.v.MountPoint(), gw)
+	}
 	return nil
 }
 
@@ -250,15 +256,16 @@ func (a *App) requestHMAC(ctx context.Context, j journal.Writer, event, name str
 
 // unwrapFIDO opens M with a key touch. Resident slots go first: one touch
 // covers all of them. Then the credential ID slots, one request each, as
-// before resident slots existed.
-func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool) (m *secret.Buffer, s *keyslot.Slot, err error) {
+// before resident slots existed. A non-nil gw rides on the resident touch
+// only: the OpenPGP key comes from the resident credential.
+func (a *App) unwrapFIDO(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool, gw *gpgWith) (m *secret.Buffer, s *keyslot.Slot, err error) {
 	done := func(error) {}
 	defer func() { done(err) }()
-	return a.unwrapFIDOKey(ctx, j, name, h, pin, &done)
+	return a.unwrapFIDOKey(ctx, j, name, h, pin, gw, &done)
 }
 
 // unwrapFIDOKey is unwrapFIDO; done is set once the touch is requested.
-func (a *App) unwrapFIDOKey(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool, done *func(error)) (*secret.Buffer, *keyslot.Slot, error) {
+func (a *App) unwrapFIDOKey(ctx context.Context, j journal.Writer, name string, h *keyslot.Header, pin bool, gw *gpgWith, done *func(error)) (*secret.Buffer, *keyslot.Slot, error) {
 	slots := h.SlotsOf(keyslot.KindFIDO2)
 	resident := len(h.SlotsOf(keyslot.KindFIDO2RK)) > 0
 	if len(slots) == 0 && !resident {
@@ -276,7 +283,7 @@ func (a *App) unwrapFIDOKey(ctx context.Context, j journal.Writer, name string, 
 	*done = a.promptTouch(ctx, name)
 	var last error = fido.ErrNoCredentials
 	if resident {
-		m, s, err := a.unwrapResident(ctx, j, name, h, auth, pin)
+		m, s, err := a.unwrapResident(ctx, j, name, h, auth, pin, gw)
 		if err == nil {
 			return m, s, nil
 		}
