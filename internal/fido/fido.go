@@ -155,8 +155,11 @@ var (
 	ErrUVBlocked      = errors.New("fingerprint blocked: open with --pin or --phrase")
 	ErrTimeout        = errors.New("touch timed out")
 	ErrDenied         = errors.New("request denied on the key")
-	ErrUnsupported    = errors.New("key does not support hmac-secret")
-	ErrProtocol       = errors.New("tool response not parsed")
+	// ErrBusy means the key is still busy with another request, such as one
+	// whose tool was killed when another key answered (fanOut).
+	ErrBusy        = errors.New("key busy with another request")
+	ErrUnsupported = errors.New("key does not support hmac-secret")
+	ErrProtocol    = errors.New("tool response not parsed")
 	// ErrManyCredentials means the key holds more than one resident
 	// credential of the rp_id. Keyer keeps one per key: the hmac-secret of a
 	// second assertion is not relied on, and the user ID that tells them
@@ -193,6 +196,7 @@ var codes = map[string]error{
 	"FIDO_ERR_OPERATION_DENIED":      ErrDenied,
 	"FIDO_ERR_KEEPALIVE_CANCEL":      ErrDenied,
 	"FIDO_ERR_UNSUPPORTED_EXTENSION": ErrUnsupported,
+	"FIDO_ERR_CHANNEL_BUSY":          ErrBusy,
 	"FIDO_ERR_RX":                    ErrNoDevice,
 	"FIDO_ERR_TX":                    ErrNoDevice,
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp"
 
 	"github.com/spasontis/keyer/internal/closer"
+	"github.com/spasontis/keyer/internal/fido"
 	"github.com/spasontis/keyer/internal/openpgpkey"
 	"github.com/spasontis/keyer/internal/platform"
 	"github.com/spasontis/keyer/internal/vault"
@@ -399,4 +400,37 @@ func TestGPGOpenSessionRefused(t *testing.T) {
 			t.Fatalf("fake platform without the checks: %v", err)
 		}
 	})
+}
+
+// Two keys inserted: --key takes the OpenPGP key of the named key only,
+// whichever answers first; without it the key that answers gives its own.
+// The message names the key.
+func TestGPGPublicKeyChoice(t *testing.T) {
+	e, _, _ := gpgEnv(t)
+	e.p.auth.insert("dev1")
+	one := e.public(GPGOptions{})
+	e.p.auth.insert("dev2")
+	two := e.public(GPGOptions{})
+	if one == two {
+		t.Fatal("two keys give one OpenPGP key")
+	}
+	e.p.auth.insert("dev1", "dev2")
+	if got := e.public(GPGOptions{Key: "key-2"}); got != two {
+		t.Fatalf("--key key-2 gave %s, want %s", got, two)
+	}
+	if got := e.public(GPGOptions{Key: "key-1"}); got != one {
+		t.Fatalf("--key key-1 gave %s, want %s", got, one)
+	}
+	if msg := e.a.Err.(*bytes.Buffer).String(); !strings.Contains(msg, `of key "key-1"`) {
+		t.Fatalf("message does not name the key:\n%s", msg)
+	}
+	e.p.auth.insert("dev1")
+	if err := e.a.GPGPublic(ctxT(t), GPGOptions{Key: "key-2"}); !errors.Is(err, fido.ErrNotAccepted) {
+		t.Fatalf("--key of a key not inserted: %v", err)
+	}
+	for _, o := range []GPGOptions{{Key: "nope"}, {Key: "key-1", Phrase: true}} {
+		if err := e.a.GPGPublic(ctxT(t), o); err == nil {
+			t.Fatalf("%+v accepted", o)
+		}
+	}
 }

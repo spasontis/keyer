@@ -110,6 +110,44 @@ func TestFakeProgram(t *testing.T) {
 			fmt.Println(base64.StdEncoding.EncodeToString(fakeUserID(i)))
 			fmt.Println(base64.StdEncoding.EncodeToString(out))
 		}
+	case "assert-rk-wait", "assert-rk-both", "assert-rk-miss", "assert-rk-busy", "assert-wait":
+		// Two keys, both asked at once. /dev/hidraw8 is first in the list:
+		// -wait and -miss leave it waiting for a touch that never comes
+		// (the test kills it), -busy has it busy, -both has it answer at
+		// once with another user ID. /dev/hidraw7 is the key the owner
+		// touches: it answers (or misses, -miss) a moment later.
+		dev := args[len(args)-1]
+		if dev == "/dev/hidraw8" {
+			switch mode {
+			case "assert-rk-busy":
+				fail("FIDO_ERR_CHANNEL_BUSY")
+			case "assert-rk-both":
+			default:
+				time.Sleep(time.Minute)
+				fail("FIDO_ERR_ACTION_TIMEOUT")
+			}
+		} else {
+			time.Sleep(300 * time.Millisecond)
+			if mode == "assert-rk-miss" {
+				fail("FIDO_ERR_UV_INVALID")
+			}
+		}
+		salt, err := base64.StdEncoding.DecodeString(in[len(in)-1])
+		if err != nil || len(salt) != 32 {
+			fail("FIDO_ERR_INVALID_ARGUMENT")
+		}
+		fmt.Println(in[0])
+		fmt.Println(in[1])
+		fmt.Println("AAAA")
+		fmt.Println("AAAA")
+		if mode != "assert-wait" {
+			uid := fakeUserID(0)
+			if dev == "/dev/hidraw8" {
+				uid = fakeUserID(1)
+			}
+			fmt.Println(base64.StdEncoding.EncodeToString(uid))
+		}
+		fmt.Println(base64.StdEncoding.EncodeToString(fakeOut(salt)))
 	case "assert-rk-nouser":
 		fmt.Println(in[0])
 		fmt.Println(in[1])
@@ -499,5 +537,137 @@ func TestParseCounters(t *testing.T) {
 	c = ParseCounters([][]byte{[]byte("pin retries: 8")})
 	if c.UVRetries != -1 {
 		t.Fatalf("%+v", c)
+	}
+}
+
+// Two keys inserted, the owner touches the second in the list: every key
+// is asked at once and the touched one answers, without waiting for the
+// first to time out. The first is killed, and Discover waits for it.
+func TestCLIDiscoverAnyKey(t *testing.T) {
+	c, dir := newFakeCLI(t, "assert-rk-wait", "token")
+	salt := PRFSalt([]byte("resident input"))
+	start := time.Now()
+	got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", Salt: salt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Destroy()
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("answer after %v: the first key was waited for", d)
+	}
+	if got.Device.Path != "/dev/hidraw7" || !hmac.Equal(got.HMAC.Bytes(), fakeOut(salt[:])) {
+		t.Fatalf("device %+v", got.Device)
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls.log"))
+	if s := string(calls); !strings.Contains(s, "/dev/hidraw8") || !strings.Contains(s, "/dev/hidraw7") {
+		t.Fatalf("calls:\n%s", s)
+	}
+}
+
+// The same for a credential ID slot.
+func TestCLIHMACSecretAnyKey(t *testing.T) {
+	c, _ := newFakeCLI(t, "assert-wait", "token")
+	salt := PRFSalt([]byte("slot input"))
+	start := time.Now()
+	out, err := c.HMACSecret(ctx(t), AssertRequest{RPID: "keyer:", CredID: []byte("cred-ok"), Salt: salt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Destroy()
+	if d := time.Since(start); d > 15*time.Second || !hmac.Equal(out.Bytes(), fakeOut(salt[:])) {
+		t.Fatalf("answer after %v", d)
+	}
+}
+
+// Both keys answer; Accept takes the answer of the enrolled one, even when
+// the other answers first. Without Accept the first answer wins.
+func TestCLIDiscoverAcceptPicks(t *testing.T) {
+	c, _ := newFakeCLI(t, "assert-rk-both", "token")
+	want := fakeUserID(0)
+	got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", Accept: func(uid []byte) bool { return string(uid) == string(want) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Device.Path != "/dev/hidraw7" || string(got.UserID) != string(want) {
+		t.Fatalf("answer of %s", got.Device.Path)
+	}
+	got.Destroy()
+	got, err = c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", Accept: func([]byte) bool { return false }})
+	if !errors.Is(err, ErrNotAccepted) || got.HMAC != nil {
+		t.Fatalf("no key accepted: %v", err)
+	}
+	got, err = c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Destroy()
+	if got.Device.Path != "/dev/hidraw8" {
+		t.Fatalf("without Accept: answer of %s", got.Device.Path)
+	}
+}
+
+// A fingerprint miss on the touched key decides the request for all keys:
+// the caller repeats it, nobody waits for the untouched key.
+func TestCLIDiscoverMissEnds(t *testing.T) {
+	c, _ := newFakeCLI(t, "assert-rk-miss", "token")
+	start := time.Now()
+	_, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:"})
+	if !FingerprintMiss(err) {
+		t.Fatalf("miss: %v", err)
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("miss after %v", d)
+	}
+}
+
+// A busy key is skipped; the other answers.
+func TestCLIDiscoverBusySkipped(t *testing.T) {
+	c, _ := newFakeCLI(t, "assert-rk-busy", "token")
+	got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Destroy()
+	if got.Device.Path != "/dev/hidraw7" {
+		t.Fatalf("answer of %s", got.Device.Path)
+	}
+	if !errors.Is(ParseError([]byte("FIDO_ERR_CHANNEL_BUSY")), ErrBusy) {
+		t.Fatal("CHANNEL_BUSY is not ErrBusy")
+	}
+}
+
+// With PIN the keys are asked in turn: the tool reads the PIN from the
+// terminal, two tools at once would share it.
+func TestCLIDiscoverPINInTurn(t *testing.T) {
+	c, dir := newFakeCLI(t, "assert-rk", "token")
+	got, err := c.Discover(ctx(t), DiscoverRequest{RPID: "keyer:", PIN: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Destroy()
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls.log"))
+	s := string(calls)
+	i8, i7 := strings.Index(s, "/dev/hidraw8"), strings.Index(s, "/dev/hidraw7")
+	if i8 < 0 || i7 < 0 || i8 > i7 {
+		t.Fatalf("calls:\n%s", s)
+	}
+}
+
+func TestRankErrors(t *testing.T) {
+	blocked := &Error{Code: "FIDO_ERR_UV_BLOCKED", Err: ErrUVBlocked}
+	cases := []struct {
+		errs []error
+		want error
+	}{
+		{nil, ErrNoDevice},
+		{[]error{ErrNoCredentials, ErrNotAccepted}, ErrNotAccepted},
+		{[]error{ErrNoCredentials, ErrTimeout}, ErrTimeout},
+		{[]error{ErrTimeout, blocked}, ErrUVBlocked},
+		{[]error{ErrNoDevice, ErrBusy}, ErrBusy},
+	}
+	for _, c := range cases {
+		if got := rankErrors(c.errs); !errors.Is(got, c.want) {
+			t.Errorf("%v: %v, want %v", c.errs, got, c.want)
+		}
 	}
 }

@@ -48,6 +48,16 @@ type target struct {
 	pin bool
 }
 
+// accept limits a request to the key of userID: with two keys inserted,
+// the answer of the other one is skipped. nil when any key will do.
+func (t target) accept() func([]byte) bool {
+	if t.userID == nil {
+		return nil
+	}
+	uid := t.userID
+	return func(got []byte) bool { return string(got) == string(uid) }
+}
+
 // pickTarget chooses between a credential ID from keys.json and the
 // resident credential of the inserted key. A label of a non-resident key
 // keeps the earlier path; with no label, a key list of only non-resident
@@ -158,7 +168,10 @@ func (a *App) addResidentSlot(ctx context.Context, j journal.Writer, name string
 	} else {
 		a.say("Touch key")
 	}
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), nil, t.pin, nil)
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), nil, t.pin, t.accept())
+	if errors.Is(err, fido.ErrNotAccepted) {
+		return nil, fmt.Errorf("the key that answered is not %q (expected user %s)", t.label, userTag(t.userID))
+	}
 	if errors.Is(err, fido.ErrNoCredentials) {
 		return nil, fmt.Errorf("%w: run keyer key add <label> with this key first", err)
 	}

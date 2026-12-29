@@ -463,6 +463,35 @@ the SSH agent is not cleared.
    recipients file): the place opens, a WARNING names `keyer gpg open
    work`, no `gpg` directory.
 
+### 2.8. Two keys inserted, touch on the second
+
+Both keys with a Keyer credential (`key-1`, `key-2` in `keys.json`), both
+inserted. `fido2-token -L` lists the devices; "second" below is the key of
+the second line, whatever port it is in. On Linux the same steps apply.
+
+1. `keyer open test` (or a place with slots of both keys). Expected: both
+   LEDs blink; touch the second key: the place opens without waiting, and
+   `open-ok` names the slot of the second key. Repeat with a touch on the
+   first key: `open-ok` names the first.
+2. Right after step 1, within 30 s, `keyer gpg open test`. Expected: both
+   LEDs blink again (the key not touched in step 1 may still blink from
+   it); a touch on either key loads its OpenPGP key, the message names the
+   key (`OpenPGP key … of key "key-2"`), and no `channel busy` error stops
+   the request while the other key can answer.
+3. `keyer gpg public --key key-1`, then touch the second key (`key-2`)
+   first. Expected: nothing happens on that touch (the answer of `key-2` is
+   skipped), the request still waits; a touch on `key-1` prints the
+   fingerprint recorded for `key-1`. The same with `--key key-2`.
+4. A wrong finger on the second key. Expected: "Fingerprint not
+   recognized", both LEDs blink again for the repeat; the attempts counter
+   of the first key (`fido2-token -I`) is unchanged.
+5. `ssh` to a host with both keys in `IdentityFile`, touch the key of the
+   second `IdentityFile`. Expected: OpenSSH asks for a second touch (it
+   tries the identities in turn); the panel card does not show a miss when
+   the first key kept a lower counter from an earlier miss.
+6. `keyer key add key-3` with two keys inserted. Expected: refused with
+   "more than one key inserted: leave one", nothing asked of the keys.
+
 ## 3. Windows
 
 ### 3.1. Setup (administrator, once)

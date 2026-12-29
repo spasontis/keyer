@@ -243,8 +243,10 @@ func AssertArgs(dev string, pin bool) []string {
 	return append(args, dev)
 }
 
-// HMACSecret tries devices in turn; a key without the credential is
-// skipped.
+// HMACSecret asks every inserted key at once (fanOut): the key that is
+// touched answers, a key without the credential is skipped. With PIN the
+// keys are asked in turn: the tool reads the PIN from the terminal, and two
+// tools at once would share it.
 func (c *CLI) HMACSecret(ctx context.Context, req AssertRequest) (*secret.Buffer, error) {
 	if err := validRPID(req.RPID); err != nil {
 		return nil, err
@@ -259,9 +261,13 @@ func (c *CLI) HMACSecret(ctx context.Context, req AssertRequest) (*secret.Buffer
 	if len(devs) == 0 {
 		return nil, ErrNoDevice
 	}
+	one := func(ctx context.Context, d Device) (*secret.Buffer, error) { return c.assertOne(ctx, d.Path, req) }
+	if !req.PIN {
+		return fanOut(ctx, devs, one, func(*secret.Buffer) error { return nil }, (*secret.Buffer).Destroy)
+	}
 	last := error(ErrNoDevice)
 	for _, d := range devs {
-		out, err := c.assertOne(ctx, d.Path, req)
+		out, err := one(ctx, d)
 		if err == nil {
 			return out, nil
 		}
@@ -332,8 +338,10 @@ func DiscoverArgs(dev string, pin bool) []string {
 // rp_id, authdata, signature, user ID, hmac-secret.
 const discoverLines = 6
 
-// Discover tries devices in turn; a key without the resident credential is
-// skipped.
+// Discover asks every inserted key at once (fanOut), as HMACSecret does: a
+// key without the resident credential, or one that Accept rejects, is
+// skipped while the others are still waited for. With PIN the keys are
+// asked in turn.
 func (c *CLI) Discover(ctx context.Context, req DiscoverRequest) (Discovered, error) {
 	if err := validRPID(req.RPID); err != nil {
 		return Discovered{}, err
@@ -345,12 +353,23 @@ func (c *CLI) Discover(ctx context.Context, req DiscoverRequest) (Discovered, er
 	if len(devs) == 0 {
 		return Discovered{}, ErrNoDevice
 	}
+	one := func(ctx context.Context, d Device) (Discovered, error) { return c.discoverOne(ctx, d, req) }
+	accept := func(d Discovered) error {
+		if req.Accept != nil && !req.Accept(d.UserID) {
+			return ErrNotAccepted
+		}
+		return nil
+	}
+	if !req.PIN {
+		return fanOut(ctx, devs, one, accept, Discovered.Destroy)
+	}
 	last := error(ErrNoDevice)
 	for _, d := range devs {
-		out, err := c.discoverOne(ctx, d, req)
-		if err == nil && req.Accept != nil && !req.Accept(out.UserID) {
-			out.Destroy()
-			err = ErrNotAccepted
+		out, err := one(ctx, d)
+		if err == nil {
+			if err = accept(out); err != nil {
+				out.Destroy()
+			}
 		}
 		if err == nil {
 			return out, nil

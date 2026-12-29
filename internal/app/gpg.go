@@ -31,6 +31,11 @@ type GPGOptions struct {
 	Phrase bool
 	// Generation selects the derived key; 0 means 1.
 	Generation int
+	// Key, when set, is the keys.json label of the hardware key whose
+	// OpenPGP key is wanted: an answer of another inserted key is skipped,
+	// and the request waits for a touch of this one. Empty means any
+	// inserted key with a Keyer credential, the one that is touched.
+	Key string
 }
 
 func (o GPGOptions) generation() int {
@@ -56,52 +61,126 @@ const (
 	gpgTimeout       = 30 * time.Second
 )
 
+// gpgSource names the source of a derived OpenPGP key: the journal tag
+// (user ID tag or the phrase) and the keys.json label of the hardware key
+// that answered, empty when keys.json does not name it.
+type gpgSource struct {
+	tag, label string
+}
+
+// String is the source for messages: the label when known, else the tag.
+func (s gpgSource) String() string {
+	if s.label != "" {
+		return fmt.Sprintf("key %q", s.label)
+	}
+	if s.tag == PhraseLabel {
+		return "the phrase"
+	}
+	return "key user " + s.tag
+}
+
+// keySource names the hardware key of a user ID by its keys.json label; an
+// unreadable keys.json leaves only the tag.
+func (a *App) keySource(uid []byte) gpgSource {
+	src := gpgSource{tag: userTag(uid)}
+	if l, err := a.layout(); err == nil {
+		if keys, err := config.LoadKeyList(l.Keys()); err == nil {
+			if k, ok := keys.ByUserID(uid); ok {
+				src.label = k.Label
+			}
+		}
+	}
+	return src
+}
+
+// gpgAccept returns the Accept of a request limited to the key labeled
+// label in keys.json; nil for an empty label.
+func gpgAccept(keys *config.KeyList, label string) (func([]byte) bool, error) {
+	if label == "" {
+		return nil, nil
+	}
+	k, ok := keys.Key(label)
+	switch {
+	case !ok:
+		return nil, fmt.Errorf("key %q not in the key list", label)
+	case !k.Resident || len(k.UserID) == 0:
+		return nil, fmt.Errorf("key %q has no resident credential: the OpenPGP key comes from the resident one", label)
+	}
+	uid := append([]byte(nil), k.UserID...)
+	return func(got []byte) bool { return string(got) == string(uid) }, nil
+}
+
 // deriveGPG derives the OpenPGP key from a touch of a resident credential
-// or from a recovery phrase. Returns the journal tag of the source.
-func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GPGOptions) (*openpgpkey.Key, string, error) {
+// or from a recovery phrase.
+func (a *App) deriveGPG(ctx context.Context, j journal.Writer, name string, o GPGOptions) (*openpgpkey.Key, gpgSource, error) {
 	gen := o.generation()
 	if o.PIN && o.Phrase {
-		return nil, "", errors.New("--pin and --phrase are mutually exclusive")
+		return nil, gpgSource{}, errors.New("--pin and --phrase are mutually exclusive")
+	}
+	if o.Phrase && o.Key != "" {
+		return nil, gpgSource{}, errors.New("--key and --phrase are mutually exclusive")
 	}
 	if o.Phrase {
 		if err := j.Write(journal.Entry{Event: journal.GPGRequest, Place: name, Slot: PhraseLabel}); err != nil {
-			return nil, "", fmt.Errorf("journal: %w", err)
+			return nil, gpgSource{}, fmt.Errorf("journal: %w", err)
 		}
 		e, err := a.readPhrase()
 		if err != nil {
-			return nil, "", err
+			return nil, gpgSource{}, err
 		}
 		defer e.Destroy()
 		k, err := openpgpkey.Derive(openpgpkey.FromPhrase, e, gen)
-		return k, PhraseLabel, err
+		return k, gpgSource{tag: PhraseLabel}, err
 	}
 	if o.PIN {
 		if f, ok := a.In.(*os.File); !ok || !a.isTerminal(f) {
-			return nil, "", errors.New("--pin requires a terminal: the PIN is entered into the libfido2 tool")
+			return nil, gpgSource{}, errors.New("--pin requires a terminal: the PIN is entered into the libfido2 tool")
 		}
 	}
 	input, err := openpgpkey.PRFInput(gen)
 	if err != nil {
-		return nil, "", err
+		return nil, gpgSource{}, err
 	}
-	auth, err := a.listedAuthenticator()
+	l, err := a.layout()
 	if err != nil {
-		return nil, "", err
+		return nil, gpgSource{}, err
+	}
+	keys, err := config.LoadKeyList(l.Keys())
+	if err != nil {
+		return nil, gpgSource{}, err
+	}
+	accept, err := gpgAccept(keys, o.Key)
+	if err != nil {
+		return nil, gpgSource{}, err
+	}
+	auth, err := a.authenticator(keys)
+	if err != nil {
+		return nil, gpgSource{}, err
 	}
 	prompt := name
 	if prompt == "" {
 		prompt = "OpenPGP key"
 	}
+	if o.Key != "" {
+		prompt += ", key " + o.Key
+	}
 	done := a.promptTouch(ctx, prompt)
-	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, "", fido.PRFSalt(input), nil, o.PIN, nil)
+	d, err := a.requestResident(ctx, j, journal.GPGRequest, name, auth, o.Key, fido.PRFSalt(input), nil, o.PIN, accept)
+	if errors.Is(err, fido.ErrNotAccepted) {
+		err = fmt.Errorf("%w: the key that answered is not %q", err, o.Key)
+	}
 	done(err)
 	err = pinHint(err, o.PIN, "keyer gpg ...")
 	if err != nil {
-		return nil, "", err
+		return nil, gpgSource{}, err
 	}
 	defer d.HMAC.Destroy()
+	src := gpgSource{tag: userTag(d.UserID)}
+	if k, ok := keys.ByUserID(d.UserID); ok {
+		src.label = k.Label
+	}
 	k, err := openpgpkey.Derive(openpgpkey.FromKey, d.HMAC, gen)
-	return k, userTag(d.UserID), err
+	return k, src, err
 }
 
 // GPGPublic implements keyer gpg public: the armored public key to stdout,
@@ -120,7 +199,7 @@ func (a *App) GPGPublic(ctx context.Context, o GPGOptions) error {
 		return err
 	}
 	defer closeJ()
-	k, tag, err := a.deriveGPG(ctx, j, "", o)
+	k, src, err := a.deriveGPG(ctx, j, "", o)
 	if err != nil {
 		_ = j.Write(journal.Entry{Event: journal.GPGRequest, Result: journal.ResultError, Detail: err.Error()})
 		return err
@@ -129,8 +208,8 @@ func (a *App) GPGPublic(ctx context.Context, o GPGOptions) error {
 	if err := k.WritePublic(a.Out, true); err != nil {
 		return err
 	}
-	_ = j.Write(journal.Entry{Event: journal.GPGRequest, Cred: tag, Result: journal.ResultOK, Detail: "public"})
-	a.say("ok: OpenPGP key %s, encryption subkey %s, generation %d", k.Fingerprint(), k.SubkeyFingerprint(), o.generation())
+	_ = j.Write(journal.Entry{Event: journal.GPGRequest, Slot: src.label, Cred: src.tag, Result: journal.ResultOK, Detail: "public"})
+	a.say("ok: OpenPGP key %s of %s, encryption subkey %s, generation %d", k.Fingerprint(), src, k.SubkeyFingerprint(), o.generation())
 	return nil
 }
 
@@ -213,7 +292,7 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 		}
 	}()
 
-	k, tag, err := a.deriveGPG(ctx, j, name, o)
+	k, src, err := a.deriveGPG(ctx, j, name, o)
 	if err != nil {
 		return fail(err)
 	}
@@ -222,11 +301,11 @@ func (a *App) GPGOpen(ctx context.Context, name string, o GPGOptions) (err error
 	if err != nil {
 		return fail(err)
 	}
-	if err := j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Cred: tag, Result: journal.ResultOK}); err != nil {
+	if err := j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Slot: src.label, Cred: src.tag, Result: journal.ResultOK}); err != nil {
 		return fmt.Errorf("journal: %w", err)
 	}
 	fmt.Fprintln(a.Out, home)
-	a.say("ok: OpenPGP key %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, what)
+	a.say("ok: OpenPGP key %s of %s in the gpg-agent of %s; GNUPGHOME is the path above. Key removal and keyer close stop the agent", fpr, src, what)
 	return nil
 }
 
@@ -403,8 +482,9 @@ func (a *App) gpgAfterOpen(ctx context.Context, j journal.Writer, name, mnt stri
 		a.say("WARNING: %s: OpenPGP key not loaded with the open: %v; keyer gpg open %s asks the key again", name, err, name)
 		return
 	}
-	_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Cred: userTag(gw.user), Result: journal.ResultOK, Detail: gpgWithOpenDetail})
-	a.say("ok: OpenPGP key %s in the gpg-agent of %s, same touch", fpr, name)
+	src := a.keySource(gw.user)
+	_ = j.Write(journal.Entry{Event: journal.GPGOpen, Place: name, Slot: src.label, Cred: src.tag, Result: journal.ResultOK, Detail: gpgWithOpenDetail})
+	a.say("ok: OpenPGP key %s of %s in the gpg-agent of %s, same touch", fpr, src, name)
 }
 
 // GPGClose implements keyer gpg close [<place>]: stops the agent of the

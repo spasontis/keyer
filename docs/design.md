@@ -94,9 +94,52 @@ process can replace the watcher or read memory.
   `keyer open --pin` runs `fido2-assert -v`, and the PIN is typed into the
   terminal directly to that tool. On Windows the system dialog asks for the
   PIN.
-- Several keys inserted: devices are asked in turn. Without credential IDs an
-  enrolled key cannot be skipped without its touch, so `keyer slot add` asks
-  to leave only the new key inserted after the first touch.
+- Several keys inserted: every key is asked at once (`fanOut`,
+  `internal/fido/fanout.go`), and the key the owner touches answers; there
+  is no first key and no choice of port. Earlier the keys were asked in
+  turn, so only the first in the device list blinked: a touch on another
+  key was lost until the first timed out (seen on 2026-12-29 with two keys,
+  where the first in the list was not the one meant for the OpenPGP key).
+  - The request is decided by the first answer the request accepts or by a
+    fingerprint miss or a denial on a key: the owner acted on that key, so
+    the retry (`retryTouch`) asks every key again. Any other error belongs
+    to its key alone (no credential, an answer of a key not enrolled for
+    the request, busy, unsupported hmac-secret, blocked fingerprint) and
+    the other keys are still waited for. Without an answer the most telling
+    error is returned: an error of the key itself, then a timeout, "not
+    enrolled here", "no credential", busy, "no key".
+  - The tools of the other keys are killed once the request is decided, and
+    the request returns only after all of them ended; an output that came
+    after the decision is wiped unused. A killed tool sends no CTAPHID
+    cancel (only the process holding the channel can), so the other key may
+    keep blinking until its own touch timeout and answer a request in that
+    time with `FIDO_ERR_CHANNEL_BUSY` (`ErrBusy`), which skips that key.
+    A touch on it then does nothing.
+  - What decides which key answers: for `open`, any key with a slot in the
+    header (the user ID in the answer); for `gpg public` and `gpg open`, any
+    key with a Keyer credential, or with `--key <label>` only the key of
+    that label in `keys.json` (its user ID); for `init`, `slot add` and
+    `check --key` with a label of a resident key, only that key.
+  - With `--pin` the keys are still asked in turn: the libfido2 tool reads
+    the PIN from the terminal, and two tools would read it at once. The
+    prompt of the tool names the device; a key without the credential is
+    skipped, as before.
+  - Each key asked holds its own locked buffers (§8): 68 KiB of locked
+    memory per inserted key during a request.
+  - `keyer key add` still requires one key inserted: it writes to the key,
+    and the probe before it must reach the key that gets the credential.
+    `keyer slot add` waits until only the new key is inserted after the
+    first touch: without credential IDs an enrolled key cannot be skipped
+    without its touch.
+  - SSH: the key of an `ssh` login is chosen by OpenSSH, not by Keyer. With
+    two keys inserted OpenSSH selects the device by a touch (`sk_probe:
+    selecting sk by touch`; a resident `verify-required` key is invisible
+    to its silent probe) and then signs with the `IdentityFile` it is
+    trying; when the touched key does not hold that identity, the signature
+    fails and OpenSSH asks for a touch again for the next `IdentityFile`.
+    `keyer askpass` tells a miss by the attempts counter of each device
+    (`touchResult`), so a lower counter left on the other key by an earlier
+    miss is not reported as a new one.
 
 ### 2.4. Verification
 
@@ -713,7 +756,10 @@ of any place in the plan the screen is locked once before the first group.
   key has answered), first 8 characters of SHA-256 of the credential ID or,
   for a resident credential, of the user ID, pid, result, `prev` — SHA-256 of
   the previous line. The `key add` probe is a `check-request`. OpenPGP
-  fingerprints are not recorded. An `open-request` whose touch also asks
+  fingerprints are not recorded. Which key answered: `open-ok` names the
+  slot; `gpg-request` `ok` and `gpg-open` `ok` name the `keys.json` label
+  of the key in `slot` (empty when `keys.json` does not name it) next to
+  the user ID tag; a `gpg-request` with `--key` names the wanted label. An `open-request` whose touch also asks
   for the OpenPGP key (`gpg_with_open`, §13.2) has `detail: with-openpgp`.
 - Every touch request the panel shows is a `touch-ask` line written by the
   watcher: request number, subject (place or SSH host), source (`agent`,
@@ -806,7 +852,7 @@ the core interfaces and are selected by file name suffix.
 | `cmd/keyer` | `main.go` — command parsing | — | — | — |
 | `internal/app` | `open.go`, `close.go`, `watch.go`, `run.go`, `init.go`, `slot.go`, `status.go`, `check.go`, `resident.go`, `gpg.go`, `touch.go`, `askpass.go`, `sshwrap.go` | `tty_unix.go`, `tty_linux.go` | `tty_unix.go`, `tty_darwin.go` | `tty_windows.go` |
 | `internal/platform` | `platform.go` — interface set, `Auditor`, `MemoryHome` | `platform_linux.go`, `audit_linux.go`, `memhome_linux.go` | `platform_darwin.go`, `audit_darwin.go` | `platform_windows.go` |
-| `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
+| `internal/fido` | `fido.go` (`Authenticator`, errors), `prf.go`, `cli.go` (libfido2 tool backend), `fanout.go` (all inserted keys asked at once) | `default_linux.go` | `default_darwin.go` | `webauthn_windows.go`, `default_windows.go` |
 | `internal/keyslot` | `header.go`, `hkdf.go`, `sha256.go`, `scrub.go`, `wrap.go`, `phrase.go` | — | — | — |
 | `internal/vault` | `vault.go` (`Vault`, `State`, `.keyer-id` check), `vaulttest/fake.go` | `gocryptfs_linux.go`, `mount_linux.go` | `sparsebundle_darwin.go`, `mount_darwin.go` | `cppcryptfs_windows.go`, `mount_windows.go` |
 | `internal/watch` | `watch.go` (loop, watchdog, timers, `Presence`), `idle.go` (`IdleSource`, gdbus and ioreg sources, parsers) | `presence_linux.go`, `notify_linux.go` | `presence_darwin.go` | `presence_windows.go`, `idle_windows.go` |
@@ -884,6 +930,11 @@ SSH agent or the screen session. Test constructors refuse paths outside
     -h` takes a 64-byte salt and prints a 64-byte output whose first half
     equals the output for the first salt alone; webauthn.dll fills
     `pbSecond`. `docs/manual-checks.md` §2.6 step 3.
+12. Two keys inserted (§2.3): both keys blink for one request, a touch on
+    the second key in the device list answers, the other key stops
+    blinking at the latest at its own timeout, and a request right after
+    the decision is not refused because of the other key (`ErrBusy` skips
+    it). `docs/manual-checks.md` §2.8.
 
 ## 12. Security
 
@@ -950,6 +1001,12 @@ model assumption does not hold.
   and temporary files outside the vault (if links do not cover all profile
   directories) are unprotected. Mitigation: full-disk encryption (LUKS,
   FileVault, BitLocker) as a second layer.
+- Two keys inserted: both blink for one request (§2.3), and the one not
+  touched may blink on after the request is decided, with no panel card.
+  The rule "the LED blinks and the panel shows no card: do not touch"
+  stays: a touch on it then gives nothing to anybody, the tool that asked
+  it is gone. A program of the same user can ask both keys as it can ask
+  one (row "Program that sends its own assertion", §12.1).
 - Unlocked window between key removal and screen lock: up to 15 s for clients
   and services plus unmount, if the screen is locked last (`lock_first` in
   the settings closes this window).
@@ -1032,10 +1089,14 @@ model assumption does not hold.
 
 ### 13.2. Commands
 
-- `keyer gpg public [--pin|--phrase] [--generation <n>]` — touch (or phrase),
-  the armored public key to stdout, fingerprints to stderr. The recipients
-  of a repository are the keys of both hardware keys and of the phrase,
-  appended to one file.
+- `keyer gpg public [--pin|--phrase] [--generation <n>] [--key <label>]` —
+  touch (or phrase), the armored public key to stdout, fingerprints and the
+  key that answered to stderr. The recipients of a repository are the keys
+  of both hardware keys and of the phrase, appended to one file. With two
+  keys inserted, the key touched gives its key (§2.3); `--key` takes only
+  the key of that `keys.json` label, so the public key of each hardware key
+  is printed without removing the other. `--key` with `--phrase` is
+  refused. `gpg open` takes the same `--key`.
 - `keyer gpg open <place> [--pin|--phrase] [--generation <n>]` — the same
   gate as `open` (armed watcher, key inserted); the place must be open and
   carry its vault label. Then:

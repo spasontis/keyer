@@ -42,6 +42,8 @@ func TestDispatchUsage(t *testing.T) {
 		{"gpg", "open", "a", "b"},
 		{"gpg", "close", "a", "b"},
 		{"gpg", "close", "a", "--phrase"},
+		{"gpg", "close", "a", "--key", "yk1"},
+		{"gpg", "public", "--key"},
 		{"gpg", "open", "a", "--passphrase", "x"},
 	}
 	for _, args := range bad {

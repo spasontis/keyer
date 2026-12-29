@@ -141,10 +141,15 @@ func (a *App) counters(ctx context.Context) []fido.Counters {
 
 func modelKey(d fido.Device) string { return fmt.Sprintf("%04x:%04x", d.VID, d.PID) }
 
-// seenRetries returns the highest fingerprint attempts count seen before
-// for each key model in c and records the new highest. A success restores
-// the key maximum, so the highest count seen is the maximum after the first
-// success. A file error leaves the counts unknown.
+// deviceKey is the key of one inserted device in the counts file: its
+// path, which stays the same while the key is inserted.
+func deviceKey(d fido.Device) string { return "dev " + d.Path }
+
+// seenRetries returns the counts seen before: for each key model the
+// highest fingerprint attempts count (a success restores the key maximum,
+// so the highest count seen is the maximum after the first success), and
+// for each inserted device the count of the last read. It records the new
+// ones. A file error leaves the counts unknown.
 func (a *App) seenRetries(c []fido.Counters) map[string]int {
 	l, err := a.layout()
 	if err != nil {
@@ -157,15 +162,28 @@ func (a *App) seenRetries(c []fido.Counters) map[string]int {
 		}
 	}
 	prev := map[string]int{}
-	changed := false
 	for k, v := range seen {
 		prev[k] = v
+	}
+	changed := false
+	for k := range seen {
+		// Devices no longer inserted: a path is reused by the next key.
+		if strings.HasPrefix(k, "dev ") && c != nil {
+			delete(seen, k)
+			changed = true
+		}
 	}
 	for _, x := range c {
 		k := modelKey(x.Device)
 		if x.UVRetries > seen[k] {
 			seen[k] = x.UVRetries
 			changed = true
+		}
+		if x.UVRetries >= 0 {
+			if old, ok := prev[deviceKey(x.Device)]; !ok || old != x.UVRetries {
+				changed = true
+			}
+			seen[deviceKey(x.Device)] = x.UVRetries
 		}
 	}
 	if changed {
@@ -179,18 +197,27 @@ func (a *App) seenRetries(c []fido.Counters) map[string]int {
 	return prev
 }
 
-// touchResult tells the result of a touch from the key read after it: no
-// fingerprint attempts left is a blocked fingerprint, fewer than the
-// highest count seen is a miss. A long wait is a timeout.
+// touchResult tells the result of a touch from the keys read after it: no
+// fingerprint attempts left is a blocked fingerprint, a count lower than
+// before is a miss; a device blocked already at the last read is not
+// reported again. Before is the count of the last read of that device;
+// for a device not read before, the highest count seen for its model. So
+// with two keys inserted, a key that kept a lower count from an earlier
+// miss is not a new miss when the other key is touched. A long wait is a
+// timeout.
 func touchResult(c []fido.Counters, seen map[string]int, waited time.Duration) (string, int) {
 	if waited >= askpassTimeout {
 		return ipc.AskTimeout, 0
 	}
 	for _, x := range c {
-		switch max := seen[modelKey(x.Device)]; {
-		case x.UVRetries == 0:
+		before, known := seen[deviceKey(x.Device)]
+		if !known {
+			before = seen[modelKey(x.Device)]
+		}
+		switch {
+		case x.UVRetries == 0 && !(known && before == 0):
 			return ipc.AskPIN, 0
-		case x.UVRetries > 0 && x.UVRetries < max:
+		case x.UVRetries > 0 && x.UVRetries < before:
 			return ipc.AskMiss, x.UVRetries
 		}
 	}

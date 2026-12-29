@@ -39,9 +39,10 @@ const usage = `keyer — key-bound session vaults
                                              a place also closes open places of a higher level
   keyer run <client> [args]                  start a client from an open vault
   keyer run <place>/<client> [args]          open the place if closed, then start the client
-  keyer gpg public [--pin|--phrase] [--generation <n>]
-                                             derived OpenPGP public key to stdout
-  keyer gpg open [<place>] [--pin|--phrase] [--generation <n>]
+  keyer gpg public [--pin|--phrase] [--generation <n>] [--key <label>]
+                                             derived OpenPGP public key to stdout; the key
+                                             touched answers, --key takes only that key
+  keyer gpg open [<place>] [--pin|--phrase] [--generation <n>] [--key <label>]
                                              derived secret key to a gpg-agent inside the open
                                              place, or without a place in the runtime directory
                                              held in RAM (Linux); prints its GNUPGHOME
@@ -267,11 +268,11 @@ func dispatchGPG(ctx context.Context, a *app.App, rest []string) error {
 	if len(rest) < 1 {
 		return errUsage
 	}
-	pos, b, v, err := flags(rest[1:], []string{"--pin", "--phrase"}, []string{"--generation"})
+	pos, b, v, err := flags(rest[1:], []string{"--pin", "--phrase"}, []string{"--generation", "--key"})
 	if err != nil {
 		return errUsage
 	}
-	o := app.GPGOptions{PIN: b["--pin"], Phrase: b["--phrase"]}
+	o := app.GPGOptions{PIN: b["--pin"], Phrase: b["--phrase"], Key: v["--key"]}
 	if g, ok := v["--generation"]; ok {
 		n, err := strconv.Atoi(g)
 		if err != nil || n < 1 {

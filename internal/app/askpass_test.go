@@ -53,6 +53,11 @@ func TestTouchResult(t *testing.T) {
 		{"maximum unknown", []fido.Counters{dev("a", 2)}, nil, time.Second, ipc.AskOK, 0},
 		{"no counters", nil, seen, time.Second, ipc.AskOK, 0},
 		{"key without the counter", []fido.Counters{dev("a", -1)}, seen, time.Second, ipc.AskOK, 0},
+		{"blocked, maximum unknown", []fido.Counters{dev("a", 0)}, nil, time.Second, ipc.AskPIN, 0},
+		// Two keys: b kept 2 from an earlier miss, a is touched and answers.
+		{"other key lower from before", []fido.Counters{dev("a", 3), dev("b", 2)}, map[string]int{"1050:0406": 3, "dev a": 3, "dev b": 2}, time.Second, ipc.AskOK, 0},
+		{"other key blocked from before", []fido.Counters{dev("a", 3), dev("b", 0)}, map[string]int{"1050:0406": 3, "dev a": 3, "dev b": 0}, time.Second, ipc.AskOK, 0},
+		{"miss on the second key", []fido.Counters{dev("a", 3), dev("b", 1)}, map[string]int{"1050:0406": 3, "dev a": 3, "dev b": 2}, time.Second, ipc.AskMiss, 1},
 	}
 	for _, c := range cases {
 		s, l := touchResult(c.c, c.seen, c.waited)
@@ -71,9 +76,18 @@ func TestSeenRetries(t *testing.T) {
 	if got := e.a.seenRetries([]fido.Counters{dev("a", 2)}); got["1050:0406"] != 3 {
 		t.Fatalf("%v", got)
 	}
-	// A lower count does not lower the maximum.
-	if got := e.a.seenRetries(nil); got["1050:0406"] != 3 {
+	// A lower count does not lower the maximum; the device keeps its last count.
+	if got := e.a.seenRetries(nil); got["1050:0406"] != 3 || got["dev a"] != 2 {
 		t.Fatalf("%v", got)
+	}
+	// A device no longer inserted is forgotten.
+	if got := e.a.seenRetries([]fido.Counters{dev("b", 3)}); got["dev a"] != 2 {
+		t.Fatalf("%v", got)
+	}
+	if got := e.a.seenRetries(nil); got["dev b"] != 3 {
+		t.Fatalf("%v", got)
+	} else if _, ok := got["dev a"]; ok {
+		t.Fatalf("removed device kept: %v", got)
 	}
 }
 
