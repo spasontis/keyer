@@ -92,10 +92,28 @@ func (a *App) SlotAdd(ctx context.Context, name, keyLabel string, phrase bool) e
 			}
 		}
 	} else {
-		if err := a.waitSwap(ctx, auth, keyLabel, swapped); err != nil {
-			return err
+		// Two keys inserted: every key is asked and only the new one is
+		// accepted (addResidentSlot), so the enrolled key may stay in; that
+		// keeps open places open, since removing it closes them. When the
+		// backend cannot wait for the new key past the enrolled one (a
+		// system dialog answers with the key touched), or the new key is
+		// not inserted, the swap below follows.
+		direct := false
+		if devs, err := auth.Devices(ctx); err == nil && len(devs) > 1 {
+			direct = true
+			slot, err = a.addResidentSlot(ctx, j, name, auth, h, m, keys, t)
+			if errors.Is(err, errOtherKey) {
+				direct = false
+			} else if err != nil {
+				return err
+			}
 		}
-		slot, err = a.addResidentSlot(ctx, j, name, auth, h, m, keys, t)
+		if !direct {
+			if err := a.waitSwap(ctx, auth, keyLabel, swapped); err != nil {
+				return err
+			}
+			slot, err = a.addResidentSlot(ctx, j, name, auth, h, m, keys, t)
+		}
 	}
 	if err != nil {
 		return err

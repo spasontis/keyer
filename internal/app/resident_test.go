@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"strings"
@@ -210,4 +211,42 @@ func TestCloseWithoutSettings(t *testing.T) {
 	if e.state("fresh") == vault.StateOpen {
 		t.Fatal("place left open")
 	}
+}
+
+// Two keys inserted, the enrolled one stays in: slot add takes the touch of
+// the enrolled key for M and the answer of the new key for the slot, with
+// no swap, so places opened by the enrolled key stay open. The enrolled
+// key answering again is skipped.
+func TestSlotAddBothInserted(t *testing.T) {
+	e := newEnv(t)
+	ctx := ctxT(t)
+	e.p.auth.insert("dev1")
+	e.must(e.a.KeyAdd(ctx, "key-1", false))
+	e.p.auth.insert("dev2")
+	e.must(e.a.KeyAdd(ctx, "key-2", false))
+	e.p.auth.insert("dev1")
+	e.must(e.a.Init(ctx, "sessions", "key-1"))
+	e.p.auth.insert("dev1", "dev2")
+	swaps := 0
+	e.p.auth.afterDiscover = func() {
+		if devs, _ := e.p.auth.Devices(ctx); len(devs) != 2 {
+			swaps++
+		}
+	}
+	e.must(e.a.SlotAdd(ctx, "sessions", "key-2", false))
+	e.p.auth.afterDiscover = nil
+	if swaps != 0 {
+		t.Fatal("a key was removed during slot add")
+	}
+	s, ok := e.header("sessions").Slot("key-2")
+	if !ok || s.Kind != keyslot.KindFIDO2RK {
+		t.Fatalf("slots %+v", e.header("sessions").Slots)
+	}
+	if strings.Contains(e.a.Err.(*bytes.Buffer).String(), "Leave only key") {
+		t.Fatalf("asked for a swap:\n%s", e.a.Err)
+	}
+	// The new slot opens with dev2 alone.
+	e.startWatcher()
+	e.p.auth.insert("dev2")
+	e.openClose("sessions")
 }

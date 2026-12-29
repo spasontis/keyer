@@ -485,8 +485,8 @@ func TestFullFlow(t *testing.T) {
 	e.must(os.WriteFile(vault.SettingsPath(mnt), []byte(settings), 0o600))
 
 	// Second key: both inserted, key-1 unwraps M; key-1 is then removed and
-	// the new slot is key-2. A resident credential has no ID to skip the
-	// enrolled key by, so slot add waits until the new key is alone.
+	// the new slot is key-2, asked alone. With both left inserted the new
+	// key is taken past the enrolled one (TestSlotAddBothInserted).
 	e.p.auth.insert("dev1", "dev2")
 	var once sync.Once
 	e.p.auth.afterDiscover = func() { once.Do(func() { e.p.auth.insert("dev2") }) }

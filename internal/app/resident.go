@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/spasontis/keyer/internal/config"
@@ -27,6 +28,10 @@ const ResidentSlot = "resident"
 // slot of the vault names its user ID. Fallback treats it like a key
 // without the credential, so the next slot or device is tried.
 var errNotEnrolled = fmt.Errorf("%w: the inserted key has no slot in this vault", fido.ErrNoCredentials)
+
+// errOtherKey means only keys other than the one a new slot is for
+// answered; slot add then asks to leave the new key alone and repeats.
+var errOtherKey = fmt.Errorf("%w: not the key of the new slot", fido.ErrNotAccepted)
 
 // userTag is the journal and message name of a resident credential: the
 // first 8 hex characters of SHA-256 of the user ID, as credTag does for a
@@ -168,9 +173,31 @@ func (a *App) addResidentSlot(ctx context.Context, j journal.Writer, name string
 	} else {
 		a.say("Touch key")
 	}
-	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), nil, t.pin, t.accept())
+	// The key of the new slot only: with the enrolled key still inserted,
+	// its answer is skipped and the new key is waited for (fanOut).
+	want := t.accept()
+	var mu sync.Mutex
+	var had *keyslot.Slot
+	accept := func(uid []byte) bool {
+		if s, enrolled := h.SlotByUserID(uid); enrolled {
+			mu.Lock()
+			had = s
+			mu.Unlock()
+			return false
+		}
+		return want == nil || want(uid)
+	}
+	d, err := a.requestResident(ctx, j, journal.OpenRequest, name, auth, t.label, fido.PRFSalt(in), nil, t.pin, accept)
 	if errors.Is(err, fido.ErrNotAccepted) {
-		return nil, fmt.Errorf("the key that answered is not %q (expected user %s)", t.label, userTag(t.userID))
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case t.userID != nil:
+			return nil, fmt.Errorf("%w: the inserted key is not %q (expected user %s)", errOtherKey, t.label, userTag(t.userID))
+		case had != nil:
+			return nil, fmt.Errorf("%w: the inserted key already has slot %q in this vault", errOtherKey, had.Label)
+		}
+		return nil, errOtherKey
 	}
 	if errors.Is(err, fido.ErrNoCredentials) {
 		return nil, fmt.Errorf("%w: run keyer key add <label> with this key first", err)

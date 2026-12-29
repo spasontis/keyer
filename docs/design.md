@@ -128,9 +128,14 @@ process can replace the watcher or read memory.
     memory per inserted key during a request.
   - `keyer key add` still requires one key inserted: it writes to the key,
     and the probe before it must reach the key that gets the credential.
-    `keyer slot add` waits until only the new key is inserted after the
-    first touch: without credential IDs an enrolled key cannot be skipped
-    without its touch.
+  - `keyer slot add` with the enrolled and the new key both inserted: the
+    first touch (on the enrolled key) unwraps `M`, the second request
+    accepts only a key without a slot in the header (and, for a label in
+    `keys.json`, only its user ID), so the enrolled key stays inserted and
+    places it opened stay open; removing it would close them (§5). Only
+    when every key that answered is refused (a backend that answers with
+    the key touched, such as the Windows dialog) or one key is inserted,
+    slot add asks to leave only the new key inserted, as before.
   - SSH: the key of an `ssh` login is chosen by OpenSSH, not by Keyer. With
     two keys inserted OpenSSH selects the device by a touch (`sk_probe:
     selecting sk by touch`; a resident `verify-required` key is invisible
@@ -453,7 +458,7 @@ and unwrap (§8).
 
 - Each key has its own slot with the same `M`; either key opens the vault.
 - `keyer slot add` unwraps `M` with a touch of an already enrolled key, then
-  wraps it with a touch of the new one. Removing a slot does not change `M`: an
+  wraps it with a touch of the new one; both may stay inserted (§2.3). Removing a slot does not change `M`: an
   old header copy in backups still opens with the removed key, its
   fingerprint or PIN. If `M` leaks, the vault is recreated.
 - Losing the header loses the vault. A copy of `keyer.json` is kept off the

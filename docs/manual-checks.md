@@ -491,6 +491,11 @@ the second line, whatever port it is in. On Linux the same steps apply.
    the first key kept a lower counter from an earlier miss.
 6. `keyer key add key-3` with two keys inserted. Expected: refused with
    "more than one key inserted: leave one", nothing asked of the keys.
+7. `keyer slot add test key-2` with `key-1` (enrolled) and `key-2` both
+   inserted and `test` open. Expected: the first touch on `key-1` unwraps
+   the key, then both blink again; a touch on `key-1` is skipped, a touch
+   on `key-2` adds the slot; no "Leave only key" line, `test` stays open
+   (`keyer status`), and `keyer open test` later opens with `key-2` alone.
 
 ## 3. Windows
 
